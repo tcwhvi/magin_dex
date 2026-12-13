@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="15sp"
+            android:lineSpacingExtra="2dp"
+            android:text="正在检查状态…" />
+
+        <Button
+            android:id="@+id/actionButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="…" />
+
+        <LinearLayout
+            android:id="@+id/configGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="外接显示器"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/displayInfoText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textSize="14sp"
+                android:text="检测中…" />
+
+            <Button
+                android:id="@+id/detectButton"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="重新检测" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="分辨率"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/resolutionGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/radioAuto"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="跟随显示器" />
+
+                <RadioButton
+                    android:id="@+id/radio1080"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="1920 × 1080" />
+
+                <RadioButton
+                    android:id="@+id/radio1440"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="2560 × 1440" />
+
+                <RadioButton
+                    android:id="@+id/radio4k"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="3840 × 2160（4K）" />
+            </RadioGroup>
+
+            <TextView
+                android:id="@+id/dpiLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="DPI：160（数字越大，界面越大）"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/dpiSeek"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="160"
+                android:progress="40" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:alpha="0.6"
+                android:text="1080p 屏推荐 160；眼镜/文字偏小可拉到 180~200；4K 推荐 220。" />
+
+            <RadioGroup
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/fps60"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="60 帧" />
+
+                <RadioButton
+                    android:id="@+id/fps30"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="16dp"
+                    android:text="30 帧（省电）" />
+            </RadioGroup>
+
+            <CheckBox
+                android:id="@+id/windowedSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:checked="false"
+                android:text="窗口模式（实验：App 以窗口打开）" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:alpha="0.6"
+                android:text="默认关闭：每个 App 整屏铺满。这台机器没有 DeX，系统不会给虚拟屏上的窗口画标题栏/关闭按钮，开了只能靠触摸板拖窗口边缘。" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/startButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="启动外接屏"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/viewerButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="打开预览"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/stopButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="停止"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/refreshButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            style="?android:attr/borderlessButtonStyle"
+            android:text="刷新状态" />
+    </LinearLayout>
+</ScrollView>

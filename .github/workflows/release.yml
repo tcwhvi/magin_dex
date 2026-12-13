@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve version from the release tag
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Tag '${TAG}' is not a vMAJOR.MINOR.PATCH release tag." >&2
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          # Derived from the version itself so it only ever grows and never has to
+          # be remembered (same scheme as anyapk).
+          code=$(( major * 10000 + minor * 100 + patch ))
+          echo "version=${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
+          echo "versionCode=${code}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${TAG} as versionCode ${code}"
+
+      # The build comes from the tag itself, not from whatever main has moved on
+      # to since.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+
+      - name: Align version for build
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          code="${{ steps.version.outputs.versionCode }}"
+          sed -i -E "s/(versionName\s*=\s*)\"[^\"]+\"/\1\"${version}\"/" app/build.gradle.kts
+          sed -i -E "s/(versionCode\s*=\s*)[0-9]+/\1${code}/" app/build.gradle.kts
+          grep -E 'versionName|versionCode' app/build.gradle.kts
+
+      # The release variant is signed with this cached keystore so every tag keeps
+      # the same signature — otherwise each upgrade would need an uninstall first.
+      # assembleRelease does not auto-generate the debug keystore, so create it
+      # ourselves on a cache miss using the standard, well-known debug credentials.
+      - name: Cache signing keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Ensure signing keystore exists
+        run: |
+          set -euo pipefail
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      # The runner occasionally cannot reach services.gradle.org, which makes the
+      # wrapper die before the build starts. Fetch the distribution ourselves with
+      # retries and a mirror fallback, then run that Gradle directly.
+      - name: Provision Gradle 8.2
+        run: |
+          set -euo pipefail
+          GRADLE_ZIP="$RUNNER_TEMP/gradle-8.2-bin.zip"
+          if [ ! -f "$GRADLE_ZIP" ]; then
+            curl -fL --retry 5 --retry-all-errors --retry-delay 3 \
+              -o "$GRADLE_ZIP" \
+              https://services.gradle.org/distributions/gradle-8.2-bin.zip || \
+            curl -fL --retry 5 --retry-all-errors --retry-delay 3 \
+              -o "$GRADLE_ZIP" \
+              https://mirrors.cloud.tencent.com/gradle/gradle-8.2-bin.zip
+          fi
+          unzip -q -o "$GRADLE_ZIP" -d "$RUNNER_TEMP/gradle-dist"
+          "$RUNNER_TEMP/gradle-dist/gradle-8.2/bin/gradle" --version
+
+      - name: Build release APK
+        run: |
+          "$RUNNER_TEMP/gradle-dist/gradle-8.2/bin/gradle" --no-daemon assembleRelease
+
+      - name: Stage APK with release name
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp app/build/outputs/apk/release/app-release.apk \
+             "release/magicdex-${{ steps.version.outputs.version }}.apk"
+          ls -la release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: release/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          # The tag already exists and already points at the right commit; this
+          # only attaches the build to it.
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: release/magicdex-${{ steps.version.outputs.version }}.apk

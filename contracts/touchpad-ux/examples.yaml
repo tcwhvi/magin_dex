@@ -1,0 +1,128 @@
+task: touchpad-ux
+examples:
+  - id: swipe-over-titlebar
+    given: 触摸板模式下指针落在窗口标题栏空白处
+    when: 单指在触摸板上直接滑动（未长按）
+    then: 指针移动，窗口 bounds 不变；不出现拖动
+  - id: longpress-drag
+    given: 指针在标题栏空白处按下
+    when: 保持不动约 420ms（手震反馈）后拖动
+    then: 窗口跟随指针移动；松开后停在目标位置
+  - id: doubletap-drag
+    given: 指针在标题栏空白处
+    when: 双击后第二次按下不松手直接拖
+    then: 第二次按下后立即进入拖窗，窗口跟随指针
+  - id: tap-title-no-drag
+    given: 指针在标题栏空白处按下
+    when: 抖动不超过 14 视频像素后松开
+    then: 窗口不移动（视为单击置顶）
+  - id: click-raise
+    given: 两个窗口重叠
+    when: 单击后面窗口的标题栏空白处
+    then: 该窗口提到最前
+  - id: double-click-max
+    when: 380ms 内双击标题栏空白处
+    then: 窗口最大化/还原
+  - id: edge-swipe-no-resize
+    given: 指针落在窗口边缘 9u 热区内
+    when: 单指直接滑动（未长按）
+    then: 指针移动，窗口不缩放
+  - id: longpress-resize
+    given: 指针落在窗口边缘热区内
+    when: 长按到手震后拖动
+    then: 窗口按对应边缩放
+  - id: tap-max
+    given: 指针悬停 □ 按钮（悬停高亮确认）
+    when: 点击
+    then: 窗口最大化/还原，不出现拖动
+  - id: tap-min
+    given: 指针悬停 — 按钮
+    when: 点击
+    then: 桌面（LauncherActivity）回前台，窗口收进任务栏；桌面上不残留该窗口的标题栏
+  - id: minimize-no-ghost-bar
+    given: 窗口态点 — 最小化后
+    when: 指针悬停在原窗口标题栏位置并点击
+    then: 点击穿透到桌面（不会命中任何窗口按钮）；被最小化的应用保持存活
+  - id: restore-from-taskbar
+    given: 应用已最小化
+    when: 点击任务栏中该应用的图标
+    then: 应用回到前台；再点一次（图标处于聚焦态）→ 回到桌面
+  - id: rapid-app-switch
+    given: 两个应用都在任务栏
+    when: 在同一位置快速点按任务栏图标来回切换
+    then: 每次切换正确置前；两个应用进程都不被杀、任务不消失
+  - id: swipe-cancels-click
+    given: 指针停在任意可点击目标上（任务栏图标 / 标题栏按钮 / 抽屉应用）
+    when: 手指按下后直接在触摸板上滑动（移动超过约 40 视频像素）
+    then: 只移动指针；松手不触发该目标的点击（不切应用、不点按钮、不开应用）
+  - id: content-longpress-drag
+    given: 指针停在应用内容上（如播放器、列表、进度条）
+    when: 长按约 0.42 秒（手震）后拖动
+    then: 应用收到按住拖动（可拖进度条、左右滑动调节、拖动列表），松手结束
+  - id: content-doubletap-drag
+    given: 指针停在应用内容上
+    when: 双击后第二次按下不松手直接拖
+    then: 第二次按下后立即进入应用内拖动
+  - id: fold-keeps-apps
+    given: 会话运行中且有应用窗口
+    when: 合上手机
+    then: 眼镜继续显示桌面与应用；应用任务与进程都保留；外屏出现触摸板
+  - id: unfold-returns
+    given: 合盖使用中
+    when: 展开手机
+    then: 触摸板回到内屏，眼镜画面不中断（必要时自动请求关键帧恢复）
+  - id: taskbar-stable-order
+    given: 任务栏有多个应用图标
+    when: 点击任意图标切换应用（图标顺序不应随前后台变化）
+    then: 图标位置固定不变（按首次出现顺序）；只有下划线跟随当前前台应用
+  - id: taskbar-no-hold-close
+    given: 指针悬停任务栏应用图标
+    when: 按住任意时长（如 1.5 秒）后松手
+    then: 全程不出现任何 ✕ 或红色警示；松手按普通点击处理（切换 / 回桌面），应用绝不关闭
+  - id: tap-close
+    given: 指针悬停 ✕ 按钮
+    when: 点击
+    then: 窗口关闭（任务从虚拟屏消失）
+  - id: tap-fullscreen
+    given: 指针悬停 ⛶ 按钮
+    when: 点击
+    then: 窗口铺满整屏（bounds 0,0-全屏），标题栏与任务栏消失
+  - id: fs-reveal-top
+    given: 已进入全屏
+    when: 指针移到顶部 10px 内
+    then: 全宽标题栏滑出，⛶ 显示收回样式；指针离开约 1.4s 后自动隐藏
+  - id: fs-reveal-bottom
+    given: 已进入全屏
+    when: 指针移到底部 10px 内
+    then: 任务栏滑出，可点应用图标/时钟/☰；指针离开约 1.4s 后隐藏
+  - id: fs-swipe-on-bar
+    given: 全屏标题栏已呼出，指针在标题栏上
+    when: 单指直接滑动（未长按/未双击）
+    then: 指针移动，窗口保持全屏（不误拖出）
+  - id: fs-longpress-drag-out
+    given: 全屏标题栏已呼出
+    when: 长按到手震后拖动
+    then: 窗口先还原为记忆尺寸，再跟随指针移动
+  - id: esc-exit-fullscreen
+    given: 已进入全屏
+    when: 实体键盘或屏幕键盘按 Esc
+    then: 退出全屏，回到进入前的窗口尺寸与位置
+  - id: fs-max-button
+    given: 全屏标题栏已呼出
+    when: 点击 □
+    then: 退出全屏并停在最大化窗口（铺满但保留任务栏空间）
+  - id: fs-home-and-switch
+    given: 已进入全屏
+    when: 底部呼出任务栏后点时钟，再点任务栏中的应用图标
+    then: 先生桌面回前台；再切回应用且应用仍是全屏
+  - id: fs-doubletap-bar
+    given: 全屏标题栏已呼出
+    when: 380ms 内双击标题栏空白处
+    then: 退出全屏回到记忆尺寸
+  - id: immersive
+    given: 进入触摸板页
+    when: 截图
+    then: 底部没有系统导航按钮；操作控制键贴底可用；状态栏仍在
+  - id: restore-nav
+    when: 从屏幕底边上滑
+    then: 系统导航栏临时呼出，随后自动隐藏
