@@ -65,7 +65,7 @@ class DesktopController(
          */
         private const val CLICK_CANCEL_SLOP = 40f
 
-        private const val TITLE_BAR_H = 52f
+        private const val TITLE_BAR_H = 42f
 
         /** Width of the revealed fullscreen bar, as a fraction of the display. */
         private const val FS_BAR_WIDTH = 0.38f
@@ -81,7 +81,7 @@ class DesktopController(
         private const val REVEAL_LINGER_MS = 1_400L
 
         private const val DRAWER_COLS = 8
-        private const val DRAWER_ROWS = 3
+        private const val DRAWER_ROWS = 4
         private const val APPLY_INTERVAL_MS = 60L
     }
 
@@ -137,6 +137,9 @@ class DesktopController(
     // Fullscreen chrome: hidden until the pointer visits the top edge.
     private var fsBarVisible = false
     private var fsBarSeenAt = 0L
+    /** Taskbar revealed by hovering the bottom edge while an app is fullscreen. */
+    private var fsTaskbarVisible = false
+    private var fsTaskbarSeenAt = 0L
 
     private var drawerOpen = false
     private var pressedApp = -1
@@ -178,9 +181,11 @@ class DesktopController(
 
     private fun unit() = vh / 1080f
     private fun barHeight() = TITLE_BAR_H * unit()
-    private fun taskbarHeight() = 58f * unit()
+    private fun taskbarHeight() = 56f * unit()
     private fun taskbarMargin() = 12f * unit()
-    private fun edgeSlop() = (9f * unit()).coerceAtLeast(6f)
+    /** Bottom edge of the usable window area: above the dock strip. */
+    private fun usableBottom() = vh - taskbarHeight() - taskbarMargin()
+    private fun edgeSlop() = (16f * unit()).coerceAtLeast(10f)
 
     private fun taskbarRect(): RectF {
         val h = taskbarHeight()
@@ -190,8 +195,20 @@ class DesktopController(
 
     private fun titleBarRect(b: Rect): RectF {
         val h = barHeight()
-        val top = (b.top - h).coerceAtLeast(1f * unit())
+        val top = b.top - h
         return RectF(b.left.toFloat(), top, b.right.toFloat(), top + h)
+    }
+
+    /**
+     * True when [vx],[vy] grabs the title bar. When the window is dragged partly above
+     * the screen the bar may be off-screen; the top strip of the window itself then
+     * doubles as the grab handle so the window can always be pulled back down.
+     */
+    private fun inTitleBar(b: Rect, bar: RectF, vx: Float, vy: Float): Boolean {
+        if (bar.contains(vx, vy)) return true
+        if (b.top >= barHeight()) return false
+        if (vx < b.left || vx > b.right) return false
+        return vy >= maxOf(b.top.toFloat(), 0f) && vy < b.top + barHeight()
     }
 
     /** Close / fullscreen / maximise / minimise button rects, right to left. */
@@ -283,6 +300,28 @@ class DesktopController(
         return false
     }
 
+    /**
+     * Window rects of the tasks stacked above [task] that intersect [rect]. Used to
+     * clip a lower window's title bar so it never paints over an upper app.
+     */
+    private fun coverRectsAbove(snap: DexSnapshot, task: DexTask, rect: RectF): List<Rect> {
+        val idx = snap.tasks.indexOfFirst { it.taskId == task.taskId }
+        if (idx <= 0) return emptyList()
+        val r = Rect(
+            rect.left.toInt(), rect.top.toInt(),
+            rect.right.toInt(), rect.bottom.toInt()
+        )
+        val now = SystemClock.uptimeMillis()
+        val out = ArrayList<Rect>(2)
+        for (i in 0 until idx) {
+            val above = snap.tasks[i]
+            if (!above.visible || above.minimized) continue
+            val b = boundsOf(above, now)
+            if (Rect.intersects(b, r)) out.add(Rect(b))
+        }
+        return out
+    }
+
     private fun updateTransform(viewW: Int, viewH: Int) {
         if (viewW <= 0 || viewH <= 0) return
         scale = min(viewW / vw, viewH / vh)
@@ -291,12 +330,6 @@ class DesktopController(
     }
 
     /** Maps a point in a view that shows the video onto video coordinates. */
-    fun toVideo(x: Float, y: Float, viewW: Int, viewH: Int): Pair<Float, Float> {
-        updateTransform(viewW, viewH)
-        if (scale <= 0f) return 0f to 0f
-        return (x - offX) / scale to (y - offY) / scale
-    }
-
     // -- Drawing --------------------------------------------------------------------
 
     fun draw(canvas: Canvas, viewW: Int, viewH: Int, cursor: Pair<Float, Float>?) {
@@ -313,9 +346,11 @@ class DesktopController(
 
         drawWindows(canvas, snap, now, fs)
         if (fs != null && fsBarVisible) drawFullscreenBar(canvas, fs)
+        drawResizeDraft(canvas)
         drawSnapPreview(canvas)
-        // A fullscreen app owns the whole screen: no taskbar, no drawer.
-        if (fs == null) {
+        // A fullscreen app owns the screen; the taskbar only slides in when the
+        // pointer visits the bottom edge (and is drawn above everything else).
+        if (fs == null || fsTaskbarVisible) {
             drawTaskbar(canvas, snap, cursor)
             if (drawerOpen) drawDrawer(canvas, snap, cursor)
         }
@@ -342,11 +377,23 @@ class DesktopController(
             if (isFullscreenOf(task, snap, now)) continue
             val b = boundsOf(task, now)
             val bar = titleBarRect(b)
-            // Hidden behind something above (the desktop after a minimize, another
-            // window): no bar — it would float at a fake position on screen.
-            if (coveredByAbove(snap, task, bar)) continue
+            // The video is a single layer, so every bar we draw lands on top of every
+            // window. A bar belonging to a window that sits *below* another one must
+            // therefore be clipped to the visible part, otherwise it paints chrome
+            // over the upper app's content.
+            val covers = coverRectsAbove(snap, task, bar)
+            val barInt = Rect(
+                bar.left.toInt(), bar.top.toInt(), bar.right.toInt(), bar.bottom.toInt()
+            )
+            if (covers.any { it.contains(barInt) }) continue
             val focused = task.taskId == focusedId
             val active = task.taskId == activeTaskId && mode != MODE_NONE
+
+            val clipSave = canvas.save()
+            if (covers.isNotEmpty()) {
+                canvas.clipRect(bar)
+                for (c in covers) canvas.clipOutRect(c)
+            }
 
             // Soft drop shadow under the title bar, so the window reads as a card.
             fill.color = 0x33000000
@@ -374,12 +421,15 @@ class DesktopController(
                     8 * u, 8 * u, stroke
                 )
             }
+            canvas.restoreToCount(clipSave)
         }
 
         // Resize affordance: a small grip on the bottom-right corner of the focused
-        // window, so the user can find the edge hits.
+        // window, so the user can find the edge hits. A window hidden behind the
+        // desktop (minimised) must not leave its grip floating on the desktop.
         if (fs == null) list.firstOrNull()?.let { task ->
             val b = boundsOf(task, now)
+            if (coveredByAbove(snap, task, RectF(b))) return@let
             stroke.color = 0x55FFFFFF
             stroke.strokeWidth = 1.5f * u
             for (k in 0..2) {
@@ -506,6 +556,28 @@ class DesktopController(
     private var hoverButton: Int? = null
     private var hoverTaskId = -1
 
+    /** Window-edge mask under the pointer (1 left, 2 top, 4 right, 8 bottom): 0 = arrow. */
+    private var hoverResizeMask = 0
+
+    /** Target frame while a window edge is being dragged: the real window resizes once,
+     *  when the finger lifts (see [drag]). */
+    private fun drawResizeDraft(canvas: Canvas) {
+        if (mode != MODE_RESIZE) return
+        val r = draftRect ?: return
+        val u = unit()
+        fill.color = 0x224C8DFF
+        canvas.drawRoundRect(
+            RectF(r.left + 2 * u, r.top + 2 * u, r.right - 2 * u, r.bottom - 2 * u),
+            8 * u, 8 * u, fill
+        )
+        stroke.color = 0xCC4C8DFF.toInt()
+        stroke.strokeWidth = 2f * u
+        canvas.drawRoundRect(
+            RectF(r.left + 1 * u, r.top + 1 * u, r.right - 1 * u, r.bottom - 1 * u),
+            8 * u, 8 * u, stroke
+        )
+    }
+
     private fun drawSnapPreview(canvas: Canvas) {
         val preview = snapPreview ?: return
         val u = unit()
@@ -524,32 +596,53 @@ class DesktopController(
 
     private var snapPreview: Rect? = null
 
-    /** First-seen order of taskbar tasks, so icons never jump around on activation. */
-    private val taskbarOrder = HashMap<Int, Int>()
+    /** First-seen order of taskbar apps (by package), so icons never jump around. */
+    private val taskbarOrder = HashMap<String, Int>()
     private var taskbarOrderNext = 0
 
     private fun taskbarTasks(snap: DexSnapshot): List<DexTask> {
-        val apps = snap.tasks.filter {
-            !it.home && it.packageName != context.packageName
-        }
-        val present = apps.map { it.taskId }.toHashSet()
+        // One icon per app (Win11-style): keep the front-most task of each package
+        // (tasks are top-first). A second window/task of the same app shares the icon.
+        val apps = snap.tasks
+            .filter { !it.home && it.packageName != context.packageName }
+            .distinctBy { it.packageName }
+        val present = apps.map { it.packageName }.toHashSet()
         taskbarOrder.keys.retainAll(present)
         for (task in apps) {
-            if (!taskbarOrder.containsKey(task.taskId)) {
-                taskbarOrder[task.taskId] = taskbarOrderNext++
+            if (!taskbarOrder.containsKey(task.packageName)) {
+                taskbarOrder[task.packageName] = taskbarOrderNext++
             }
         }
-        return apps.sortedBy { taskbarOrder[it.taskId] ?: Int.MAX_VALUE }
+        return apps.sortedBy { taskbarOrder[it.packageName] ?: Int.MAX_VALUE }
     }
 
+    /**
+     * Centred dock (Win11 style): ☰, running apps, then the clock; the pill hugs its
+     * content and the whole strip is centred on the screen.
+     */
     private fun taskbarItems(snap: DexSnapshot): List<BarItem> {
         val bar = taskbarRect()
         val u = unit()
-        val items = ArrayList<BarItem>()
-        val inset = 8 * u
-        var x = bar.left + inset
-        val btn = bar.height() * 0.66f
+        val inset = 12 * u
+        val btn = bar.height() * 0.74f
+        val icon = bar.height() * 0.62f
+        val afterBtn = 16 * u
+        val appGap = 12 * u
+        val clockW = 130 * u
+        val apps = taskbarTasks(snap)
 
+        // Width first, so the dock can be centred; drop trailing apps when full.
+        var width = inset + btn + afterBtn + clockW + inset
+        val shown = ArrayList<DexTask>()
+        val maxWidth = (vw - 2 * bar.left).coerceAtLeast(200f)
+        for (task in apps) {
+            if (width + icon + appGap > maxWidth) break
+            shown.add(task)
+            width += icon + appGap
+        }
+        var x = ((vw - width) / 2f).coerceAtLeast(bar.left) + inset
+
+        val items = ArrayList<BarItem>()
         items.add(
             BarItem(
                 KIND_ALL_APPS,
@@ -557,50 +650,49 @@ class DesktopController(
                 null
             )
         )
-        x += btn + 10 * u
-
+        x += btn + afterBtn
         // Every app task on the display, visible or hidden behind the desktop: a
         // minimised window has to stay reachable from the taskbar. Icons keep the
         // order apps were first seen in — z-order changes must not reshuffle them.
-        val apps = taskbarTasks(snap)
-        val clockWidth = 60 * u
-        val limit = bar.right - inset - clockWidth
-        for (task in apps) {
-            val icon = bar.height() * 0.72f
-            if (x + icon > limit) break
+        for (task in shown) {
             items.add(
                 BarItem(KIND_TASK, RectF(x, bar.centerY() - icon / 2, x + icon, bar.centerY() + icon / 2), task)
             )
-            x += icon + 8 * u
+            x += icon + appGap
         }
-
         items.add(
-            BarItem(
-                KIND_CLOCK,
-                RectF(bar.right - inset - clockWidth, bar.top, bar.right - inset, bar.bottom),
-                null
-            )
+            BarItem(KIND_CLOCK, RectF(x, bar.top, x + clockW, bar.bottom), null)
         )
         return items
+    }
+
+    /** The visible dock background: the pill hugs the items (plus the inner inset). */
+    private fun taskbarPill(snap: DexSnapshot, items: List<BarItem>): RectF {
+        val bar = taskbarRect()
+        val inset = 12 * unit()
+        val first = items.firstOrNull()?.rect?.left ?: bar.left
+        val last = items.lastOrNull()?.rect?.right ?: bar.right
+        return RectF(first - inset, bar.top, last + inset, bar.bottom)
     }
 
     private fun drawTaskbar(canvas: Canvas, snap: DexSnapshot, cursor: Pair<Float, Float>?) {
         val bar = taskbarRect()
         val u = unit()
+        val items = taskbarItems(snap)
+        val pill = taskbarPill(snap, items)
 
         fill.color = 0x1A000000
         canvas.drawRoundRect(
-            RectF(bar.left, bar.top + 3 * u, bar.right, bar.bottom + 3 * u),
-            bar.height() / 2.6f, bar.height() / 2.6f, fill
+            RectF(pill.left, pill.top + 3 * u, pill.right, pill.bottom + 3 * u),
+            pill.height() / 2.6f, pill.height() / 2.6f, fill
         )
         fill.color = 0xF0141720.toInt()
-        canvas.drawRoundRect(bar, bar.height() / 2.6f, bar.height() / 2.6f, fill)
+        canvas.drawRoundRect(pill, pill.height() / 2.6f, pill.height() / 2.6f, fill)
         stroke.color = 0x22FFFFFF
         stroke.strokeWidth = 1f * u
-        canvas.drawRoundRect(bar, bar.height() / 2.6f, bar.height() / 2.6f, stroke)
+        canvas.drawRoundRect(pill, pill.height() / 2.6f, pill.height() / 2.6f, stroke)
 
         val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId ?: -1
-        val items = taskbarItems(snap)
         for ((index, item) in items.withIndex()) {
             val hovered = cursor != null && item.rect.contains(cursor.first, cursor.second)
             when (item.kind) {
@@ -649,14 +741,23 @@ class DesktopController(
                     val cal = Calendar.getInstance()
                     val hh = String.format("%02d", cal.get(Calendar.HOUR_OF_DAY))
                     val mm = String.format("%02d", cal.get(Calendar.MINUTE))
+                    val time = "$hh:$mm"
+                    val wk = "周" + "日一二三四五六"[cal.get(Calendar.DAY_OF_WEEK) - 1]
+                    val date = "${cal.get(Calendar.MONTH) + 1}月${cal.get(Calendar.DAY_OF_MONTH)}日 $wk"
+                    val cx = item.rect.centerX()
                     boldText.textSize = 15 * u
                     boldText.color = 0xFFE4E8EF.toInt()
-                    val label = "$hh:$mm"
                     canvas.drawText(
-                        label, 0, label.length,
-                        item.rect.right - boldText.measureText(label),
-                        item.rect.centerY() - (boldText.descent() + boldText.ascent()) / 2f,
-                        boldText
+                        time, 0, time.length,
+                        cx - boldText.measureText(time) / 2f,
+                        item.rect.centerY() - 2 * u, boldText
+                    )
+                    text.textSize = 10 * u
+                    text.color = 0xFFB9BFCB.toInt()
+                    canvas.drawText(
+                        date, 0, date.length,
+                        cx - text.measureText(date) / 2f,
+                        item.rect.centerY() + 13 * u, text
                     )
                 }
             }
@@ -671,11 +772,12 @@ class DesktopController(
         val bar = taskbarRect()
         val u = unit()
         val cols = DRAWER_COLS
-        val cell = 104 * u
+        val cell = 132 * u
         val rows = ((apps.size + cols - 1) / cols).coerceAtMost(DRAWER_ROWS)
         val panelBottom = bar.top - 10 * u
         val panelTop = panelBottom - (rows * cell + 18 * u)
-        val panel = RectF(bar.left, panelTop, bar.right, panelBottom)
+        val usedCols = min(apps.size, cols).coerceAtLeast(1)
+        val panel = RectF(bar.left, panelTop, bar.left + usedCols * cell + 20 * u, panelBottom)
 
         fill.color = 0xFF141821.toInt()
         canvas.drawRoundRect(panel, 16 * u, 16 * u, fill)
@@ -701,10 +803,10 @@ class DesktopController(
                     12 * u, 12 * u, fill
                 )
             }
-            val iconSize = 42 * u
+            val iconSize = 56 * u
             val iconRect = RectF(
-                cellRect.centerX() - iconSize / 2, cellRect.top + 14 * u,
-                cellRect.centerX() + iconSize / 2, cellRect.top + 14 * u + iconSize
+                cellRect.centerX() - iconSize / 2, cellRect.top + 16 * u,
+                cellRect.centerX() + iconSize / 2, cellRect.top + 16 * u + iconSize
             )
             val icon = app.icon
             if (icon != null) {
@@ -713,7 +815,7 @@ class DesktopController(
                 fill.color = 0xFF4C8DFF.toInt()
                 canvas.drawRoundRect(iconRect, 9 * u, 9 * u, fill)
             }
-            text.textSize = 12.5f * u
+            text.textSize = 15f * u
             text.color = if (hovered) 0xFFFFFFFF.toInt() else 0xFFCBD1DC.toInt()
             val label = TextUtils.ellipsize(
                 app.label, text, cellRect.width() - 10 * u, TextUtils.TruncateAt.END
@@ -721,13 +823,17 @@ class DesktopController(
             canvas.drawText(
                 label.toString(), 0, label.length,
                 cellRect.centerX() - text.measureText(label.toString()) / 2f,
-                cellRect.top + 14 * u + iconSize + 16 * u, text
+                cellRect.top + 16 * u + iconSize + 19 * u, text
             )
         }
     }
 
     private fun drawCursor(canvas: Canvas, vx: Float, vy: Float) {
         val u = unit()
+        if (hoverResizeMask != 0) {
+            drawResizeCursor(canvas, vx, vy, hoverResizeMask)
+            return
+        }
         arrow.reset()
         arrow.moveTo(vx, vy)
         arrow.lineTo(vx, vy + 17 * u)
@@ -742,6 +848,39 @@ class DesktopController(
         stroke.color = 0x99000000.toInt()
         stroke.strokeWidth = 1.2f * u
         canvas.drawPath(arrow, stroke)
+    }
+
+    /** Double-headed resize cursor, oriented by the window edge under the pointer. */
+    private fun drawResizeCursor(canvas: Canvas, vx: Float, vy: Float, mask: Int) {
+        val u = unit()
+        val left = mask and 1 != 0
+        val top = mask and 2 != 0
+        val right = mask and 4 != 0
+        val bottom = mask and 8 != 0
+        val horizontal = left || right
+        val vertical = top || bottom
+        val angle = when {
+            horizontal && vertical ->
+                // NW-SE edges (left+top / right+bottom) -> "\", the other diagonal -> "/"
+                if ((left && top) || (right && bottom)) 45f else -45f
+            horizontal -> 0f
+            else -> 90f
+        }
+        val len = 9f * u
+        val head = 4.5f * u
+        canvas.save()
+        canvas.translate(vx, vy)
+        canvas.rotate(angle)
+        for (pass in 0..1) {
+            stroke.color = if (pass == 0) 0xCC000000.toInt() else Color.WHITE
+            stroke.strokeWidth = if (pass == 0) 4.2f * u else 2.2f * u
+            canvas.drawLine(-len, 0f, len, 0f, stroke)
+            canvas.drawLine(-len, 0f, -len + head, -head, stroke)
+            canvas.drawLine(-len, 0f, -len + head, head, stroke)
+            canvas.drawLine(len, 0f, len - head, -head, stroke)
+            canvas.drawLine(len, 0f, len - head, head, stroke)
+        }
+        canvas.restore()
     }
 
     // -- Input ---------------------------------------------------------------------
@@ -787,9 +926,9 @@ class DesktopController(
 
         val fs = fullscreenTop(snap)
 
-        // Taskbar first: it floats above every window. A fullscreen app hides it
-        // completely — it must never steal clicks at the bottom of the screen.
-        if (fs == null && taskbarRect().contains(vx, vy)) {
+        // Taskbar first: it floats above every window. With a fullscreen app it is
+        // hidden until revealed at the bottom edge.
+        if ((fs == null || fsTaskbarVisible) && taskbarRect().contains(vx, vy)) {
             val idx = hitTaskbar(vx, vy, snap)
             if (idx >= 0) {
                 pressedItem = idx
@@ -813,7 +952,7 @@ class DesktopController(
             if (isFullscreenOf(task, snap, now)) continue
             val b = boundsOf(task, now)
             val bar = titleBarRect(b)
-            if (bar.contains(vx, vy) && !coveredByAbove(snap, task, bar)) {
+            if (inTitleBar(b, bar, vx, vy) && !coveredByAbove(snap, task, bar)) {
                 return pressTitleBar(task, bar, snap, vx, vy, now, padMode, fullscreen = false)
             }
             if (b.contains(vx.toInt(), vy.toInt()) && !coveredByAbove(snap, task, RectF(b))) {
@@ -913,12 +1052,37 @@ class DesktopController(
                 if (!moved) return true
                 val maxW = videoW.toFloat()
                 val maxH = videoH.toFloat()
-                var left = startRect.left + dx
-                var top = startRect.top + dy
+                // Dragging a maximised (snapped / □) window away restores its previous
+                // size, like Windows: the window shrinks back under the pointer, the
+                // pointer keeping its relative spot on the title bar.
+                if (isMaximized(startRect, videoW, videoH)) {
+                    val restore = restoreBounds.remove(activeTaskId)
+                    if (restore != null && restore.width() < startRect.width()) {
+                        val barH = barHeight()
+                        val relX = ((pressVX - startRect.left) / startRect.width()).coerceIn(0f, 1f)
+                        val relY = ((pressVY - (startRect.top - barH)) / barH).coerceIn(0f, 1f)
+                        val newW = restore.width()
+                        val newH = restore.height()
+                        val newLeft = (vx - relX * newW).roundToInt()
+                        val newTop = (vy + (1f - relY) * barH).roundToInt()
+                        startRect = Rect(newLeft, newTop, newLeft + newW, newTop + newH)
+                        pressVX = vx
+                        pressVY = vy
+                    }
+                }
+                val mx = vx - pressVX
+                val my = vy - pressVY
+                var left = startRect.left + mx
+                var top = startRect.top + my
                 val w = startRect.width()
                 val h = startRect.height()
-                left = left.coerceIn(-w * 0.35f, maxW - w * 0.65f)
-                top = top.coerceIn(-h * 0.25f, maxH - h * 0.5f)
+                // Partial off-screen is allowed (like Windows) as long as a strip of
+                // the window stays reachable: >= 80px on every side. The top may go a
+                // little above the screen, with the window's own top strip left as the
+                // grab handle (inTitleBar).
+                left = left.coerceIn(-(w - 80f), maxW - 80f)
+                val minTop = -(barHeight() - 12f)
+                top = top.coerceIn(minTop, maxOf(minTop, maxH - 80f))
                 val r = Rect(
                     left.roundToInt(), top.roundToInt(),
                     (left + w).roundToInt(), (top + h).roundToInt()
@@ -931,7 +1095,10 @@ class DesktopController(
                 if (!moved) return true
                 val r = resizeRect(startRect, edgeMask, dx, dy, videoW, videoH)
                 draftRect = r
-                applyIfDue(r)
+                // Only the preview moves while the finger is down: each `am task resize`
+                // costs an ADB round trip and re-laying out the app, so resizing the
+                // real window on a 60 ms cadence stuttered. The frame is applied once,
+                // in release().
             }
         }
         return true
@@ -1091,7 +1258,11 @@ class DesktopController(
                 }
             }
             MODE_RESIZE -> {
-                draftRect?.let { optimistic[activeTaskId] = it to SystemClock.uptimeMillis() + 1500 }
+                val rect = draftRect
+                if (moved && rect != null) {
+                    shell.resize(activeTaskId, rect)
+                    optimistic[activeTaskId] = rect to SystemClock.uptimeMillis() + 1500
+                }
             }
             MODE_NONE -> {
                 // A button click only needs the release to land inside the button's
@@ -1115,7 +1286,7 @@ class DesktopController(
                                 toggleMaximize(activeTaskId)
                             }
                         }
-                        BTN_MIN -> shell.showHome()
+                        BTN_MIN -> minimizeTask(activeTaskId)
                     }
                 }
                 if (!clickCancelled && pressedItem >= 0) {
@@ -1138,12 +1309,16 @@ class DesktopController(
         return clickThrough
     }
 
+    /** Edge mask under the pointer (1 left, 2 top, 4 right, 8 bottom), 0 = plain arrow. */
+    fun resizeCursorMask(): Int = hoverResizeMask
+
     /** Highlights the button under the pointer; called from the viewer's pointer tick. */
     fun updateHover(vx: Float, vy: Float) {
         val snap = shell.snapshot
         val now = SystemClock.uptimeMillis()
         var found: Int? = null
         var taskId = -1
+        var resizeMask = 0
 
         val fs = fullscreenTop(snap)
         if (fs != null) {
@@ -1157,9 +1332,11 @@ class DesktopController(
             }
         } else {
             fsBarVisible = false
+            fsTaskbarVisible = false
             for (task in appWindows(snap)) {
                 if (isFullscreenOf(task, snap, now)) continue
-                val bar = titleBarRect(boundsOf(task, now))
+                val b = boundsOf(task, now)
+                val bar = titleBarRect(b)
                 if (bar.contains(vx, vy)) {
                     if (!coveredByAbove(snap, task, bar)) {
                         val btn = hitButton(bar, vx, vy)
@@ -1170,12 +1347,18 @@ class DesktopController(
                     }
                     break
                 }
+                // Resize cursor on the window edges of the front window under the pointer.
+                if (b.contains(vx.toInt(), vy.toInt()) && !coveredByAbove(snap, task, RectF(b))) {
+                    resizeMask = edgeHit(b, vx, vy)
+                    break
+                }
             }
         }
         if (found != hoverButton || taskId != hoverTaskId) {
             hoverButton = found
             hoverTaskId = taskId
         }
+        hoverResizeMask = resizeMask
     }
 
     /**
@@ -1190,11 +1373,19 @@ class DesktopController(
             fsBarVisible = true
             fsBarSeenAt = now
         }
+        if (vy >= vh - zone) {
+            fsTaskbarVisible = true
+            fsTaskbarSeenAt = now
+        }
         if (fsBarVisible) {
             if (fsBarRect().contains(vx, vy)) fsBarSeenAt = now
             // Keep the bar while its window is being dragged out of fullscreen.
             val dragging = mode != MODE_NONE && activeTaskId == fs.taskId
             if (!dragging && now - fsBarSeenAt > REVEAL_LINGER_MS) fsBarVisible = false
+        }
+        if (fsTaskbarVisible) {
+            if (taskbarRect().contains(vx, vy)) fsTaskbarSeenAt = now
+            if (now - fsTaskbarSeenAt > REVEAL_LINGER_MS) fsTaskbarVisible = false
         }
     }
 
@@ -1218,10 +1409,11 @@ class DesktopController(
 
     private fun snapTarget(vy: Float, vx: Float, videoW: Int, videoH: Int): Rect? {
         val zone = 26f * unit()
+        val top = barHeight().toInt()
         val usableH = (videoH - taskbarHeight() - taskbarMargin()).roundToInt()
-        if (vy < zone) return Rect(0, 0, videoW, usableH)
-        if (vx < zone) return Rect(0, 0, videoW / 2, usableH)
-        if (vx > videoW - zone) return Rect(videoW / 2, 0, videoW, usableH)
+        if (vy < zone) return Rect(0, top, videoW, usableH)
+        if (vx < zone) return Rect(0, top, videoW / 2, usableH)
+        if (vx > videoW - zone) return Rect(videoW / 2, top, videoW, usableH)
         return null
     }
 
@@ -1231,14 +1423,15 @@ class DesktopController(
         val u = unit()
         val minW = 320 * u
         val minH = 220 * u
+        val topMin = barHeight()
         var l = base.left.toFloat()
         var t = base.top.toFloat()
         var r = base.right.toFloat()
         var b = base.bottom.toFloat()
         if (mask and 1 != 0) l = (l + dx).coerceIn(0f, r - minW)
-        if (mask and 2 != 0) t = (t + dy).coerceIn(0f, b - minH)
+        if (mask and 2 != 0) t = (t + dy).coerceIn(topMin, b - minH)
         if (mask and 4 != 0) r = (r + dx).coerceIn(l + minW, videoW.toFloat())
-        if (mask and 8 != 0) b = (b + dy).coerceIn(t + minH, videoH.toFloat())
+        if (mask and 8 != 0) b = (b + dy).coerceIn(t + minH, usableBottom())
         return Rect(l.roundToInt(), t.roundToInt(), r.roundToInt(), b.roundToInt())
     }
 
@@ -1283,7 +1476,7 @@ class DesktopController(
         val bar = taskbarRect()
         val u = unit()
         val cols = DRAWER_COLS
-        val cell = 104 * u
+        val cell = 132 * u
         val rows = ((apps.size + cols - 1) / cols).coerceAtMost(DRAWER_ROWS)
         val panelBottom = bar.top - 10 * u
         val panelTop = panelBottom - (rows * cell + 18 * u)
@@ -1317,26 +1510,57 @@ class DesktopController(
                 val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId
                 Log.i(TAG, "taskbar tap: task=${task.taskId} focused=$focusedId")
                 if (task.taskId == focusedId) {
-                    // Clicking the focused app's icon hides it — same as DeX.
-                    shell.showHome()
+                    // Clicking the focused app's icon hides it — only that window.
+                    minimizeTask(task.taskId)
+                } else if (!task.freeform || isFullscreenOf(task, snap, SystemClock.uptimeMillis())) {
+                    // A true-fullscreen task lives below the always-on-top freeform
+                    // layer and can never rise again. If the app already has a window,
+                    // raise that one; otherwise bring the fullscreen app back as a
+                    // window — exactly once (a fresh window task then becomes the
+                    // app's taskbar icon).
+                    val now = SystemClock.uptimeMillis()
+                    val window = appWindows(snap).firstOrNull {
+                        it.packageName == task.packageName && it.taskId != task.taskId &&
+                            it.freeform && !isFullscreenOf(it, snap, now)
+                    }
+                    val blocked = snap.tasks.any { it.visible && it.freeform && it.taskId != task.taskId }
+                    if (window != null) {
+                        showTask(window.taskId)
+                    } else if (!blocked) {
+                        // Nothing freeform (always-on-top) is in the way — e.g. the app
+                        // was minimised from fullscreen and the desktop is a fullscreen
+                        // task too: a plain toFront restores it in place, fullscreen and
+                        // without reloading.
+                        showTask(task.taskId)
+                    } else {
+                        Log.i(TAG, "taskbar tap: fullscreen task ${task.taskId} -> window")
+                        hiddenTasks.remove(task.taskId)
+                        val target = restoreBounds.remove(task.taskId) ?: defaultRect(snap.width, snap.height)
+                        exitFullscreen(task, target)
+                    }
                 } else {
-                    shell.toFront(task.taskId)
+                    showTask(task.taskId)
                 }
             }
-            KIND_CLOCK -> shell.showHome()
+            KIND_CLOCK -> if (fullscreenTop(snap) == null) shell.showHome()
         }
     }
 
-    /** What "maximised" means here: the whole display above the taskbar. */
+    /**
+     * What "maximised" means here: the display above the taskbar, below the title-bar
+     * strip. The top starts at [barHeight] so the bar sits above the window content
+     * instead of painting over the app's own top row.
+     */
     private fun fullRect(videoW: Int, videoH: Int): Rect =
-        Rect(0, 0, videoW, (videoH - taskbarHeight() - taskbarMargin()).roundToInt())
+        Rect(0, barHeight().toInt(), videoW, (videoH - taskbarHeight() - taskbarMargin()).roundToInt())
 
     /** A window to fall back on when there is no remembered size. */
     private fun defaultRect(videoW: Int, videoH: Int): Rect {
         val w = (videoW * 0.66f).roundToInt()
         val h = (videoH * 0.72f).roundToInt()
         val x = (videoW - w) / 2
-        val y = ((videoH - h) / 2 - taskbarMargin()).roundToInt().coerceAtLeast(0)
+        val topMin = barHeight().toInt()
+        val y = ((videoH - h) / 2 - taskbarMargin()).roundToInt().coerceAtLeast(topMin)
         return Rect(x, y, x + w, y + h)
     }
 
@@ -1387,7 +1611,7 @@ class DesktopController(
         val now = SystemClock.uptimeMillis()
         val current = boundsOf(task, now)
         if (isFullscreenBounds(current, videoW, videoH)) {
-            exitFullscreen(task, restoreBounds.remove(taskId) ?: defaultRect(videoW, videoH))
+            exitAllFullscreen(snap)
             return
         }
         restoreBounds[taskId] = Rect(current)
@@ -1416,12 +1640,106 @@ class DesktopController(
         return true
     }
 
+    /** Tasks hidden behind the desktop by [minimizeTask] until they are restored. */
+    private val hiddenTasks = HashSet<Int>()
+
+    /**
+     * Minimises one window: the desktop goes to the front covering everything, then
+     * every other shown window is raised back above it — only [taskId] stays hidden.
+     * The hidden set is tracked here instead of trusting the (stale) snapshot, so
+     * minimising window B never pops a previously minimised window A back up.
+     */
+    fun minimizeTask(taskId: Int) {
+        val snap = shell.snapshot
+        // 全屏档期间不能最小化：全屏任务是独占位，回桌面会让层级混在一起。
+        if (fullscreenTop(snap) != null) return
+        pruneHidden(snap)
+        hiddenTasks.add(taskId)
+        val others = appWindows(snap)
+            .filter { it.taskId != taskId && it.taskId !in hiddenTasks }
+            .map { it.taskId }
+        shell.minimizeTask(taskId, others)
+    }
+
+    fun showTask(taskId: Int) {
+        hiddenTasks.remove(taskId)
+        shell.toFront(taskId)
+    }
+
+    /** A hidden task that now sits above the desktop (shown again) is no longer hidden. */
+    private fun pruneHidden(snap: DexSnapshot) {
+        if (hiddenTasks.isEmpty()) return
+        val ids = snap.tasks.map { it.taskId }.toHashSet()
+        hiddenTasks.retainAll(ids)
+        val launcherIdx = snap.tasks.indexOfFirst { it.packageName == context.packageName }
+        if (launcherIdx < 0) return
+        for (i in 0 until launcherIdx) {
+            val t = snap.tasks[i]
+            if (t.visible && !t.home) hiddenTasks.remove(t.taskId)
+        }
+    }
+
+    /** Package of the front-most app window; null when the desktop is in front. */
+    fun frontPackage(): String? {
+        val snap = shell.snapshot
+        val now = SystemClock.uptimeMillis()
+        val top = appWindows(snap).firstOrNull() ?: return null
+        if (isFullscreenOf(top, snap, now)) return top.packageName
+        return if (coveredByAbove(snap, top, RectF(boundsOf(top, now)))) null else top.packageName
+    }
+
+    /** Alt+Tab without a remote desktop in front: raise the next window. */
+    fun cycleWindows() {
+        val snap = shell.snapshot
+        val list = appWindows(snap)
+        if (list.size < 2) return
+        val next = list[1]
+        val now = SystemClock.uptimeMillis()
+        if (!next.freeform || isFullscreenOf(next, snap, now)) {
+            val blocked = snap.tasks.any { it.visible && it.freeform && it.taskId != next.taskId }
+            if (!blocked) {
+                showTask(next.taskId)
+                return
+            }
+            val target = restoreBounds.remove(next.taskId) ?: defaultRect(snap.width, snap.height)
+            exitFullscreen(next, target)
+        } else {
+            showTask(next.taskId)
+        }
+    }
+
     /** Esc while an app is fullscreen: leave fullscreen with the remembered bounds. */
     fun exitFullscreenFromKeyboard(): Boolean {
         val snap = shell.snapshot
-        val fs = fullscreenTop(snap) ?: return false
-        exitFullscreen(fs, restoreBounds.remove(fs.taskId) ?: defaultRect(snap.width, snap.height))
+        if (fullscreenTop(snap) == null) return false
+        exitAllFullscreen(snap)
         return true
+    }
+
+    /**
+     * "全屏档" is an all-or-nothing mode: entering fullscreen moves the desktop and
+     * every visible window into the fullscreen layer (freeform = always-on-top would
+     * cover a fullscreen app), so leaving it moves every fullscreen task back to a
+     * window together — never a half-fullscreen mix.
+     */
+    private fun exitAllFullscreen(snap: DexSnapshot) {
+        val now = SystemClock.uptimeMillis()
+        val targets = snap.tasks.filter {
+            !it.home && !it.freeform && it.packageName != context.packageName
+        }
+        val fallback = defaultRect(snap.width, snap.height)
+        for (t in targets) {
+            val target = restoreBounds.remove(t.taskId) ?: fallback
+            exitFullscreen(t, target)
+        }
+        // A fullscreen app that the snapshot did not list yet (just entered): make
+        // sure the top one is handled too.
+        fullscreenTop(snap)?.let { fs ->
+            if (targets.none { it.taskId == fs.taskId }) {
+                exitFullscreen(fs, restoreBounds.remove(fs.taskId) ?: fallback)
+            }
+        }
+        hiddenTasks.clear()
     }
 
     // -- App data -------------------------------------------------------------------
@@ -1475,5 +1793,4 @@ class DesktopController(
         return bmp
     }
 
-    fun isDrawerOpen() = drawerOpen
 }

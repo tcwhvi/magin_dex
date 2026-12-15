@@ -79,7 +79,8 @@ class DexService : Service() {
             serviceScope.launch {
                 withContext(Dispatchers.IO) {
                     ScrcpySession.current?.shell(
-                        "am start --display ${Display.DEFAULT_DISPLAY} -n ${packageName}/.ViewerActivity",
+                        "am start --display ${Display.DEFAULT_DISPLAY} " +
+                            "--activity-clear-top -n ${packageName}/.ViewerActivity",
                         8000L
                     )
                 }
@@ -221,7 +222,6 @@ class DexService : Service() {
                 val session = ScrcpySession(
                     context.applicationContext,
                     Prefs.getDisplaySpec(context),
-                    Prefs.getMaxFps(context),
                     windowed,
                 )
                 ScrcpySession.current = session

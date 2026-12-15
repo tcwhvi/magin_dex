@@ -4,6 +4,14 @@
 > 描述的是它如何把 DeX 跑在设备内部——这部分机制 MagicDex 原样继承。
 > 文中的产品名已统一改为 MagicDex；MagicDex 在此之上新增的桌面外壳、窗口管理与
 > 触摸板输入引擎不在本文范围内，见 `contracts/touchpad-ux/SPEC.md`。
+>
+> **2026-12-15 更新（v0.0.51）**：MagicDex 已不再走「scrcpy-server 视频编解码」链路。
+> 现在由 shell 助手 `tf.Helper`（`helper/tf/Helper.java`，app_process，shell 身份）直接
+> 创建同一个公共虚拟显示器；App 通过 `SurfaceBridgeProvider`（ContentProviderExternal）
+> 把外接屏 SurfaceView 的 Surface 交给它，系统合成结果直接落到外接屏上——没有 H.264
+> 编码、码流和解码。输入仍使用下文描述的 scrcpy 控制消息格式（stdin 二进制协议），
+> 注入由 helper 直接经 `InputManager` 完成。下文关于 scrcpy 服务端与视频管线的内容
+> 为上游原始设计，保留作原理参考（ADB 层、虚拟显示器、freeform 强制等机制仍然适用）。
 
 How MagicDex runs Samsung DeX on-device with no computer, no root, and no
 floating overlay window.

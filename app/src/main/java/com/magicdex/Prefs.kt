@@ -7,7 +7,7 @@ object Prefs {
     private const val KEY_HAS_PAIRED = "has_paired_before"
     private const val KEY_DISPLAY_SPEC = "display_spec"
     private const val KEY_MOUSE_SENS = "mouse_sensitivity"
-    private const val KEY_MAX_FPS = "max_fps"
+    private const val KEY_MOUSE_SPEED = "mouse_speed"
     private const val KEY_WINDOWED = "windowed_desktop"
 
     const val DEFAULT_DISPLAY_SPEC = "3840x2160/221"
@@ -24,17 +24,22 @@ object Prefs {
         prefs(context).edit().putBoolean(KEY_WINDOWED, value).apply()
     }
 
-    fun getMaxFps(context: Context): Int = prefs(context).getInt(KEY_MAX_FPS, 60)
-
-    fun setMaxFps(context: Context, fps: Int) {
-        prefs(context).edit().putInt(KEY_MAX_FPS, fps).apply()
-    }
-
     fun getMouseSensitivity(context: Context): Float =
         prefs(context).getFloat(KEY_MOUSE_SENS, 0.5f)
 
     fun setMouseSensitivity(context: Context, value: Float) {
         prefs(context).edit().putFloat(KEY_MOUSE_SENS, value).apply()
+    }
+
+    /**
+     * 外置鼠标（指针捕获模式）的指针增益：1.0 = 1 屏幕像素鼠标位移
+     * 对应 1 视频像素指针位移。与触摸板速度互不影响。
+     */
+    fun getMouseSpeed(context: Context): Float =
+        prefs(context).getFloat(KEY_MOUSE_SPEED, 0.8f)
+
+    fun setMouseSpeed(context: Context, value: Float) {
+        prefs(context).edit().putFloat(KEY_MOUSE_SPEED, value).apply()
     }
 
     private fun prefs(context: Context) =

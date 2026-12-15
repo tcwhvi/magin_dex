@@ -5,7 +5,6 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import java.io.IOException
-import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
@@ -27,7 +26,6 @@ import java.util.concurrent.LinkedBlockingQueue
  */
 class Controller(
     private val output: OutputStream,
-    private val input: InputStream,
 ) {
     companion object {
         private const val TAG = "Controller"
@@ -37,14 +35,28 @@ class Controller(
         private const val TYPE_INJECT_TOUCH_EVENT = 2
         private const val TYPE_INJECT_SCROLL_EVENT = 3
 
-        /** scrcpy 5.x: restart the video encoder (forces a fresh keyframe). */
-        private const val TYPE_RESET_VIDEO = 17
+        /** MagicDex helper: re-pull the output Surface from SurfaceBridge. */
+        private const val TYPE_SURFACE_REFRESH = 0x60
 
         private const val POINTER_ID_MOUSE = -1L
+
+        /**
+         * MagicDex: a physical mouse from the phone. The patched server keeps every
+         * event from this pointer a real SOURCE_MOUSE event, so a primary-button
+         * drag reaches the remote desktop as a mouse selection instead of the
+         * finger-touch drag that POINTER_ID_MOUSE produces.
+         */
+        private const val POINTER_ID_PHYSICAL_MOUSE = -2L
         private const val BUTTON_PRIMARY = 1 // MotionEvent.BUTTON_PRIMARY
 
         /** Finger travel (in video px) equal to one scroll-wheel notch. */
         private const val SCROLL_PX_PER_TICK = 64f
+
+        /** Border band (view px) inside which a pinned absolute pointer gets nudged. */
+        private const val EDGE_PX = 6f
+
+        /** Position change (view px) below which a pointer counts as pinned. */
+        private const val PIN_EPS = 0.5f
 
         /**
          * Hard ceiling on one sample. Only guards against nonsense (a glitch far
@@ -92,6 +104,11 @@ class Controller(
 
     private val queue = LinkedBlockingQueue<ByteArray>()
 
+    /** Frames handed to the socket, for the temporary on-screen pointer readout. */
+    @Volatile
+    var sentCount = 0
+        private set
+
     @Volatile
     private var running = true
 
@@ -109,22 +126,8 @@ class Controller(
         }
     }, "magicdex-control-send")
 
-    // The server pushes device messages (clipboard etc.) on this socket; they must be
-    // consumed or the server's writer eventually blocks. We have no use for them.
-    private val drainThread = Thread({
-        val buffer = ByteArray(4096)
-        try {
-            while (running && input.read(buffer) != -1) {
-                // Discard.
-            }
-        } catch (e: IOException) {
-            // Socket closed; done.
-        }
-    }, "magicdex-control-drain")
-
     fun start() {
         senderThread.start()
-        drainThread.start()
     }
 
     fun stop() {
@@ -138,13 +141,9 @@ class Controller(
         sendKey(KeyEvent.ACTION_UP, keycode)
     }
 
-    /**
-     * Asks the server to restart its video encoder. The capture is change-driven,
-     * so after the output surface is re-created on a static screen no new frame
-     * would ever arrive — the viewer would stay black. A reset forces a keyframe.
-     */
-    fun resetVideo() {
-        queue.offer(byteArrayOf(TYPE_RESET_VIDEO.toByte()))
+    /** Tells the helper the output Surface in SurfaceBridge changed. */
+    fun notifySurfaceChanged() {
+        queue.offer(byteArrayOf(TYPE_SURFACE_REFRESH.toByte()))
     }
 
     /** Forwards a physical keyboard event (including repeat/modifier state). */
@@ -187,11 +186,12 @@ class Controller(
         pressure: Float,
         actionButton: Int,
         buttons: Int,
+        pointerId: Long = POINTER_ID_MOUSE,
     ) {
         val buffer = ByteBuffer.allocate(32)
         buffer.put(TYPE_INJECT_TOUCH_EVENT.toByte())
         buffer.put(action.toByte())
-        buffer.putLong(POINTER_ID_MOUSE)
+        buffer.putLong(pointerId)
         buffer.putInt(x)
         buffer.putInt(y)
         buffer.putShort(videoWidth.toShort())
@@ -199,6 +199,7 @@ class Controller(
         buffer.putShort(pressureToU16FixedPoint(pressure))
         buffer.putInt(actionButton)
         buffer.putInt(buttons)
+        sentCount++
         queue.offer(buffer.array())
     }
 
@@ -219,6 +220,7 @@ class Controller(
         buffer.putShort(scrollToI16FixedPoint(hScroll))
         buffer.putShort(scrollToI16FixedPoint(vScroll))
         buffer.putInt(0) // buttons
+        sentCount++
         queue.offer(buffer.array())
     }
 
@@ -247,36 +249,6 @@ class Controller(
 
     // -- Gesture translation ----------------------------------------------------------
 
-    /**
-     * Forwards a physical mouse's hover / scroll events (SOURCE_MOUSE) to DeX.
-     * Clicks arrive as touch events and go through [forwardMotionEvent].
-     */
-    fun forwardMouseMotionEvent(
-        event: MotionEvent,
-        viewWidth: Int,
-        viewHeight: Int,
-        videoWidth: Int,
-        videoHeight: Int,
-    ) {
-        if (viewWidth == 0 || viewHeight == 0 || videoWidth == 0 || videoHeight == 0) return
-        val x = mapVideoX(event.x, viewWidth, viewHeight, videoWidth, videoHeight).toInt()
-        val y = mapVideoY(event.y, viewWidth, viewHeight, videoWidth, videoHeight).toInt()
-        when (event.actionMasked) {
-            MotionEvent.ACTION_HOVER_MOVE -> {
-                sendMouse(MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0)
-                lastX = x
-                lastY = y
-            }
-            MotionEvent.ACTION_SCROLL -> {
-                val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (h != 0f || v != 0f) {
-                    sendScroll(x, y, videoWidth, videoHeight, h, v)
-                }
-            }
-        }
-    }
-
     // -- Full physical-mouse engine --------------------------------------------------
     // Physical mice: native mouse events with a pointer-acceleration curve —
     // slow moves stay precise, fast sweeps cover ground. Lift-and-replace on the
@@ -284,6 +256,8 @@ class Controller(
 
     private var mousePressedButton = 0
     private var pendingPointerMove = false
+    /** The pending move came from a physical mouse (see POINTER_ID_PHYSICAL_MOUSE). */
+    private var pendingPhysicalMouse = false
     private var lastFlushedX = -1
     private var lastFlushedY = -1
 
@@ -294,13 +268,14 @@ class Controller(
     fun flushPointer(videoWidth: Int, videoHeight: Int) {
         if (!pendingPointerMove) return
         pendingPointerMove = false
+        val pid = if (pendingPhysicalMouse) POINTER_ID_PHYSICAL_MOUSE else POINTER_ID_MOUSE
         if (cursorX < 0f || videoWidth == 0 || videoHeight == 0) return
         val x = Math.round(cursorX)
         val y = Math.round(cursorY)
         if (mousePressedButton != 0) {
             sendMouse(
                 MotionEvent.ACTION_MOVE, x, y, videoWidth, videoHeight, 1f,
-                0, mousePressedButton
+                0, mousePressedButton, pointerId = pid
             )
             return
         }
@@ -308,13 +283,30 @@ class Controller(
         lastFlushedX = x
         lastFlushedY = y
         sendMouse(
-            MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0
+            MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0,
+            pointerId = pid
         )
     }
 
     private var lastMouseEvX = 0f
     private var lastMouseEvY = 0f
     private var lastMouseEvT = 0L
+
+    /** Smoothed hand speed (view px/ms) from the last real movement. */
+    private var lastMoveSpeed = 0f
+
+    /** Timestamp of that last real movement, for aging the remembered speed. */
+    private var lastMoveAt = 0L
+
+    /** Set after a surface/view-size change; the next sample only re-bases. */
+    private var rebasePending = false
+
+    /** Drops the delta reference (fold, rotation, surface rebuild). */
+    fun resetMouseReference() {
+        rebasePending = true
+        lastMoveSpeed = 0f
+        lastMoveAt = 0L
+    }
 
     /** Re-bases the delta reference (hover enter, press, release). */
     fun mouseEnterReset(event: MotionEvent) {
@@ -330,29 +322,67 @@ class Controller(
             cursorX = videoWidth / 2f
             cursorY = videoHeight / 2f
         }
+        if (rebasePending) {
+            // The view size changed (fold / unfold / rotation): the old reference is
+            // meaningless, and using it would fling the cursor across the screen.
+            rebasePending = false
+            lastMouseEvX = event.x
+            lastMouseEvY = event.y
+            lastMouseEvT = event.eventTime
+            return
+        }
         val dx = event.x - lastMouseEvX
         val dy = event.y - lastMouseEvY
         val dist = kotlin.math.hypot(dx, dy)
-        val dt = (event.eventTime - lastMouseEvT).coerceAtLeast(8L)
+        // No 8 ms floor: a high-rate mouse delivers samples every 1-2 ms, and flooring
+        // dt understated the hand speed (dx/8 instead of dx/1) — which also made the
+        // edge walk below run at a fraction of the real speed.
+        val dt = (event.eventTime - lastMouseEvT).coerceIn(1L, 100L)
         val speed = dist / dt
+        // Remember how fast the hand is actually moving: the edge walk below inherits
+        // it, so reaching a border does not change the pointer speed abruptly.
+        if (dist > 0.05f) {
+            lastMoveSpeed =
+                if (lastMoveSpeed <= 0f) speed else lastMoveSpeed * 0.6f + speed * 0.4f
+            lastMoveAt = event.eventTime
+        }
+        val atEdgeX = event.x <= EDGE_PX || event.x >= viewWidth - EDGE_PX
+        val atEdgeY = event.y <= EDGE_PX || event.y >= viewHeight - EDGE_PX
+        var mdx = dx
+        var mdy = dy
+        var speedEff = speed
+        // Walk on only when the hand is pushing straight into the border: the reported
+        // position then stops changing entirely (dist ≈ 0). Judging per axis instead
+        // made a pointer sliding *along* an edge keep drifting into it, because a
+        // stationary x looked identical to "still pushing left".
+        if (dist <= PIN_EPS && (atEdgeX || atEdgeY)) {
+            // Continue at the speed the hand had just before the border, decayed if the
+            // hand has been resting — a stale fast flick must not turn into a runaway.
+            val age = event.eventTime - lastMoveAt
+            val base = if (age > 500L) lastMoveSpeed * 0.4f else lastMoveSpeed
+            speedEff = base.coerceIn(0.35f, 3.5f)
+            val step = speedEff * dt.coerceAtMost(50L)
+            if (atEdgeX) mdx = if (event.x <= EDGE_PX) -step else step
+            if (atEdgeY) mdy = if (event.y <= EDGE_PX) -step else step
+        }
         // Uniform gain on both axes: the video is letterboxed (aspect-fit) inside
         // the touchpad view, so one unit of on-screen travel is worth the same
-        // number of video pixels in every direction. Landscape (mouse mode) is
-        // near 1:1 — natural pointer feel. Portrait gets a sub-1x slow curve so
-        // slow movements can place the cursor precisely despite the 3.5x gain.
+        // number of video pixels in every direction. The speed curve is deliberately
+        // gentle: a fast flick used to earn a 2.5x multiplier on top of the ~1.8x
+        // letterbox gain, which threw the pointer across the screen. Slow movement
+        // now stays at ~1:1 with the phone screen, and fast movement caps at 1.5x.
         val accel = if (viewHeight > viewWidth) {
-            (0.5f + speed * 0.3f).coerceIn(0.5f, 2.5f)
+            (0.55f + speedEff * 0.10f).coerceIn(0.55f, 1.35f)
         } else {
-            (1.0f + speed * 0.22f).coerceIn(1.0f, 2.2f)
+            (0.8f + speedEff * 0.12f).coerceIn(0.8f, 1.5f)
         }
         val scale = maxOf(
             videoWidth.toFloat() / viewWidth,
             videoHeight.toFloat() / viewHeight,
         )
-        val kx = scale * accel
-        val ky = scale * accel
-        cursorX = (cursorX + dx * kx).coerceIn(0f, (videoWidth - 1).toFloat())
-        cursorY = (cursorY + dy * ky).coerceIn(0f, (videoHeight - 1).toFloat())
+        val gain = scale * accel * mouseSpeed
+        cursorX = (cursorX + mdx * gain).coerceIn(0f, (videoWidth - 1).toFloat())
+        cursorY = (cursorY + mdy * gain).coerceIn(0f, (videoHeight - 1).toFloat())
         lastMouseEvX = event.x
         lastMouseEvY = event.y
         lastMouseEvT = event.eventTime
@@ -370,6 +400,7 @@ class Controller(
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> {
                 mouseAccumulate(event, viewWidth, viewHeight, videoWidth, videoHeight)
+                pendingPhysicalMouse = true
                 pendingPointerMove = true
             }
             MotionEvent.ACTION_SCROLL -> {
@@ -396,6 +427,7 @@ class Controller(
         if (viewWidth == 0 || viewHeight == 0 || videoWidth == 0 || videoHeight == 0) return
         if (event.actionMasked == MotionEvent.ACTION_MOVE) {
             mouseAccumulate(event, viewWidth, viewHeight, videoWidth, videoHeight)
+            pendingPhysicalMouse = true
             pendingPointerMove = true
         }
     }
@@ -426,16 +458,19 @@ class Controller(
                 // Hover first so remote apps see the pointer at the click spot.
                 sendMouse(
                     MotionEvent.ACTION_HOVER_MOVE,
-                    cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f, 0, 0
+                    cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f, 0, 0,
+                    pointerId = POINTER_ID_PHYSICAL_MOUSE
                 )
                 sendMouse(
                     MotionEvent.ACTION_DOWN,
-                    cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 1f, button, button
+                    cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 1f, button, button,
+                    pointerId = POINTER_ID_PHYSICAL_MOUSE
                 )
             }
             MotionEvent.ACTION_MOVE -> {
                 mouseAccumulate(event, viewWidth, viewHeight, videoWidth, videoHeight)
                 if (mousePressedButton != 0) {
+                    pendingPhysicalMouse = true
                     pendingPointerMove = true
                 }
             }
@@ -444,7 +479,7 @@ class Controller(
                 sendMouse(
                     MotionEvent.ACTION_UP,
                     cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f,
-                    mousePressedButton, 0
+                    mousePressedButton, 0, pointerId = POINTER_ID_PHYSICAL_MOUSE
                 )
                 mousePressedButton = 0
             }
@@ -453,12 +488,101 @@ class Controller(
                     sendMouse(
                         MotionEvent.ACTION_UP,
                         cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f,
-                        mousePressedButton, 0
+                        mousePressedButton, 0, pointerId = POINTER_ID_PHYSICAL_MOUSE
                     )
                     mousePressedButton = 0
                 }
             }
         }
+    }
+
+    /**
+     * Pointer gain for physical-mouse motion (1.0 = the default mapping). Applied to
+     * the absolute path in [mouseAccumulate]; pointer capture is not used anymore.
+     */
+    @Volatile
+    var mouseSpeed = 1.0f
+
+    /** Extra gain for relative (captured) motion, on top of the letterbox factor. */
+    private val CAPTURE_GAIN = 2.4f
+
+    // -- Captured (relative) mouse ---------------------------------------------------
+    // With pointer capture the system pointer is hidden and the app receives relative
+    // deltas, so the cursor can travel forever and never hits a screen border.
+
+    /** Moves by a relative delta; [buttons] != 0 makes it a drag move. */
+    fun moveRelative(
+        dx: Float, dy: Float, buttons: Int, videoWidth: Int, videoHeight: Int,
+        viewWidth: Int, viewHeight: Int,
+    ) {
+        if (videoWidth == 0 || videoHeight == 0) return
+        if (cursorX < 0f) {
+            cursorX = videoWidth / 2f
+            cursorY = videoHeight / 2f
+        }
+        // The absolute path scales screen travel by the letterbox factor so the whole
+        // video can be crossed; relative mode needs the same gain, otherwise the
+        // pointer crawls at 1 screen px per video px.
+        val scale = if (viewWidth > 0 && viewHeight > 0) {
+            maxOf(videoWidth.toFloat() / viewWidth, videoHeight.toFloat() / viewHeight)
+        } else {
+            1f
+        }
+        val gain = scale * CAPTURE_GAIN * mouseSpeed
+        cursorX = (cursorX + dx * gain).coerceIn(0f, (videoWidth - 1).toFloat())
+        cursorY = (cursorY + dy * gain).coerceIn(0f, (videoHeight - 1).toFloat())
+        val x = Math.round(cursorX)
+        val y = Math.round(cursorY)
+        if (buttons != 0) {
+            sendMouse(
+                MotionEvent.ACTION_MOVE, x, y, videoWidth, videoHeight, 1f, 0, buttons,
+                pointerId = POINTER_ID_PHYSICAL_MOUSE
+            )
+            return
+        }
+        if (x == lastFlushedX && y == lastFlushedY) return
+        lastFlushedX = x
+        lastFlushedY = y
+        sendMouse(
+            MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0,
+            pointerId = POINTER_ID_PHYSICAL_MOUSE
+        )
+    }
+
+    /** Press/release at the current cursor position (relative mode). */
+    fun buttonRelative(
+        button: Int, pressed: Boolean, buttons: Int, videoWidth: Int, videoHeight: Int,
+    ) {
+        if (videoWidth == 0 || videoHeight == 0 || cursorX < 0f) return
+        val x = cursorX.toInt()
+        val y = cursorY.toInt()
+        if (pressed) {
+            sendMouse(
+                MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0,
+                pointerId = POINTER_ID_PHYSICAL_MOUSE
+            )
+            sendMouse(
+                MotionEvent.ACTION_DOWN, x, y, videoWidth, videoHeight, 1f, button,
+                if (buttons == 0) button else buttons,
+                pointerId = POINTER_ID_PHYSICAL_MOUSE
+            )
+            mousePressedButton = button
+        } else {
+            // ACTION_BUTTON_RELEASE still reports the button being released; the server
+            // only synthesises ACTION_UP when the remaining state is 0.
+            sendMouse(
+                MotionEvent.ACTION_UP, x, y, videoWidth, videoHeight, 0f, button,
+                buttons and button.inv(),
+                pointerId = POINTER_ID_PHYSICAL_MOUSE
+            )
+            mousePressedButton = 0
+        }
+    }
+
+    /** Wheel scroll at the cursor (relative mode). */
+    fun scrollRelative(h: Float, v: Float, videoWidth: Int, videoHeight: Int) {
+        if (videoWidth == 0 || videoHeight == 0 || cursorX < 0f) return
+        sendScroll(cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, h, v)
     }
 
     // -- Touchpad engine --------------------------------------------------------------
@@ -543,8 +667,6 @@ class Controller(
     fun cursorX(): Int = cursorX.toInt()
     fun cursorY(): Int = cursorY.toInt()
 
-    fun isAppDragging(): Boolean = appDragging
-
     /**
      * Windows-touchpad drag inside the app: press the primary button at the cursor.
      * Called from the viewer when a content press becomes a deliberate drag
@@ -594,6 +716,18 @@ class Controller(
             cursorX = videoWidth / 2f
             cursorY = videoHeight / 2f
         }
+    }
+
+    /** Right click at the cursor (two-finger tap on the touchpad). */
+    private fun sendRightClick(videoWidth: Int, videoHeight: Int) {
+        sendMouse(
+            MotionEvent.ACTION_DOWN,
+            cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 1f, 2, 2
+        )
+        sendMouse(
+            MotionEvent.ACTION_UP,
+            cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f, 2, 0
+        )
     }
 
     /**
@@ -675,6 +809,8 @@ class Controller(
                 twoFinger = true
                 lastPadX = centroidX()
                 lastPadY = centroidY()
+                padDownX = lastPadX
+                padDownY = lastPadY
                 padMoved = false
             }
             MotionEvent.ACTION_POINTER_UP -> {
@@ -682,6 +818,12 @@ class Controller(
                 // remaining finger would jump the scroll (and the cursor). Ignore the
                 // rest of this gesture, like a laptop touchpad does.
                 if (twoFinger) {
+                    if (!padMoved && !suppressClick) {
+                        // Two-finger tap: right click at the cursor. Fired on the
+                        // first finger lift — by the final ACTION_UP padDone is
+                        // already set, so a click emitted there never ran.
+                        sendRightClick(videoWidth, videoHeight)
+                    }
                     padDone = true
                 }
             }
@@ -809,6 +951,7 @@ class Controller(
                         cursorY = (cursorY + dy * sens).coerceIn(0f, (videoHeight - 1).toFloat())
                         if (appDragging) {
                             // The button is held: emit a button MOVE, never a hover.
+                            pendingPhysicalMouse = false
                             pendingPointerMove = true
                         } else {
                             sendMouse(
@@ -835,8 +978,10 @@ class Controller(
                         lastPadY = cy
                     }
                 }
-                val totalDx = event.x - padDownX
-                val totalDy = event.y - padDownY
+                val totalX = if (twoFinger) centroidX() else event.x
+                val totalY = if (twoFinger) centroidY() else event.y
+                val totalDx = totalX - padDownX
+                val totalDy = totalY - padDownY
                 if (totalDx * totalDx + totalDy * totalDy > 24f * 24f) {
                     padMoved = true
                 }
@@ -859,17 +1004,9 @@ class Controller(
                     endAppDrag(videoWidth, videoHeight)
                 } else if (!padDone && !suppressClick) {
                     if (twoFinger) {
-                        if (!padMoved) {
-                            // Two-finger tap: right click at the cursor.
-                            sendMouse(
-                                MotionEvent.ACTION_DOWN,
-                                cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 1f, 2, 2
-                            )
-                            sendMouse(
-                                MotionEvent.ACTION_UP,
-                                cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, 0f, 2, 0
-                            )
-                        }
+                        // Fallback: a two-finger lift normally reports POINTER_UP
+                        // first (that is where the right click fires).
+                        if (!padMoved) sendRightClick(videoWidth, videoHeight)
                     } else if (!padTracking) {
                         // A tap only when the cursor never moved: once the finger left
                         // the dead zone the release must not click (that stray click

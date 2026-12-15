@@ -35,6 +35,19 @@ class RawInputEditText @JvmOverloads constructor(
                 }
                 return true
             }
+
+            // Backspace on a soft keyboard usually arrives as a surrounding-text
+            // delete, not as a key event; forward it to the remote instead of the
+            // (empty) field — otherwise the IME may treat the failed delete as Back.
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) onImeKey?.invoke(KeyEvent.KEYCODE_DEL)
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) onImeKey?.invoke(KeyEvent.KEYCODE_DEL)
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
         }
     }
 }

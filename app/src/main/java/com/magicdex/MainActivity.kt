@@ -33,8 +33,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var radio4k: RadioButton
     private lateinit var dpiLabel: TextView
     private lateinit var dpiSeek: android.widget.SeekBar
-    private lateinit var fps60: RadioButton
-    private lateinit var fps30: RadioButton
     private lateinit var windowedSwitch: android.widget.CheckBox
     private lateinit var startButton: Button
     private lateinit var viewerButton: Button
@@ -60,8 +58,6 @@ class MainActivity : AppCompatActivity() {
         radio4k = findViewById(R.id.radio4k)
         dpiLabel = findViewById(R.id.dpiLabel)
         dpiSeek = findViewById(R.id.dpiSeek)
-        fps60 = findViewById(R.id.fps60)
-        fps30 = findViewById(R.id.fps30)
         windowedSwitch = findViewById(R.id.windowedSwitch)
         startButton = findViewById(R.id.startButton)
         viewerButton = findViewById(R.id.viewerButton)
@@ -78,11 +74,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Restore last used DPI and FPS.
+        // Restore last used DPI.
         val spec = Prefs.getDisplaySpec(this)
         val sdpi = spec.split("/").getOrNull(1)?.toIntOrNull() ?: 160
         setDpiSlider(sdpi)
-        if (Prefs.getMaxFps(this) == 30) fps30.isChecked = true else fps60.isChecked = true
         windowedSwitch.isChecked = Prefs.getWindowed(this)
 
         dpiSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
@@ -367,7 +362,6 @@ class MainActivity : AppCompatActivity() {
         }
         val dpi = dpiSeek.progress + 120
         Prefs.setDisplaySpec(this, "${w}x${h}/${dpi}")
-        Prefs.setMaxFps(this, if (fps30.isChecked) 30 else 60)
         Prefs.setWindowed(this, windowedSwitch.isChecked)
 
         DexService.start(this)

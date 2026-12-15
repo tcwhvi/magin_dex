@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.os.Bundle
+import android.util.Log
 import android.os.SystemClock
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -61,7 +62,7 @@ class ViewerActivity : AppCompatActivity() {
             "整屏都是触摸板：单指点按=单击，双指滑=滚轮，双指长按=键盘。\n" +
                 "移动窗口：在标题栏上长按到震动再拖（或双击后拖）。\n" +
                 "应用内拖动（拖进度条等）：在内容上长按到震动再拖，或双击后按住拖。\n" +
-                "屏幕默认黑屏省电；呼键盘时会自动亮。"
+                "屏幕默认黑屏省电；触摸或呼键盘会立刻亮。"
 
         /** Touchpad long-press before an armed press turns into a drag. */
         private const val PAD_LONG_PRESS_MS = 800L
@@ -90,7 +91,8 @@ class ViewerActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var closeButton: ImageButton
     private lateinit var launchButton: android.widget.TextView
-    private lateinit var speedButton: android.widget.TextView
+    private lateinit var padSpeedButton: android.widget.TextView
+    private lateinit var mouseSpeedButton: android.widget.TextView
     private lateinit var keyboardButton: android.widget.TextView
     private lateinit var hotkeyButton: android.widget.TextView
     private lateinit var keyboardPanel: LinearLayout
@@ -112,11 +114,30 @@ class ViewerActivity : AppCompatActivity() {
         presentationOverlay?.postInvalidate()
     }
 
-    /** Keeps the shell's clock, hover state and drag preview fresh. */
+    private val IDLE_DIM_MS = 5_000L
+
+    /** Flip 5 cover display id, same value DexService watches for fold state. */
+    private val COVER_DISPLAY_ID = 1
+
+    /**
+     * Idle blackout: the OLED is dimmed to 0 brightness this long after the last
+     * finger touch. Mouse motion deliberately does not count — the screen should stay
+     * dark while only the pointer moves.
+     */
+    private val dimRunnable = Runnable {
+        if (!keyboardVisible && winKeyboardDialog == null) setDimmed(true)
+    }
+
+    private fun armDimTimer() {
+        root.removeCallbacks(dimRunnable)
+        root.postDelayed(dimRunnable, IDLE_DIM_MS)
+    }
+
+    /** Keeps the shell's clock and anything not repainted by the input paths fresh. */
     private val desktopTicker = object : Runnable {
         override fun run() {
             invalidateChrome()
-            root.postDelayed(this, 120)
+            root.postDelayed(this, 500)
         }
     }
 
@@ -149,6 +170,36 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private var mouseSens = 0.5f
+
+    /** Pointer gain for a physical mouse (independent of [mouseSens]). */
+    private var mouseSpeed = 1.0f
+
+    // -- Temporary pointer diagnostics -----------------------------------------------
+    private var debugHud: TextView? = null
+    private var dbgGeneric = 0
+    private var dbgLastKey = 0
+
+    private val hudTicker = object : Runnable {
+        override fun run() {
+            val hud = debugHud
+            if (hud != null && hud.visibility == View.VISIBLE) {
+                val ctrl = session?.controller
+                hud.text = buildString {
+                    append("ev=").append(dbgGeneric)
+                    append(" cap=")
+                        .append(if (::touchpadArea.isInitialized &&
+                            touchpadArea.hasPointerCapture()) 1 else 0)
+                    append(" capEv=").append(dbgCaptured)
+                    append(" k=").append(dbgLastKey)
+                    append(" cur=").append(ctrl?.cursorX()?.toInt()).append(',')
+                        .append(ctrl?.cursorY()?.toInt())
+                    append(" sent=").append(ctrl?.sentCount ?: 0)
+                    append(" spd=").append(mouseSpeed)
+                }
+            }
+            root.postDelayed(this, 500)
+        }
+    }
     private var screenDimmed = false
     private var winKeyboardDialog: Dialog? = null
     private lateinit var keyboardInput: RawInputEditText
@@ -184,7 +235,7 @@ class ViewerActivity : AppCompatActivity() {
     private val twoFingerHold = Runnable {
         if (maxPointers == 2 && !gestureMoved) {
             padHoldFired = true
-            toggleKeyboardAndDim()
+            toggleKeyboard()
         }
     }
 
@@ -221,6 +272,10 @@ class ViewerActivity : AppCompatActivity() {
         contentPressArmed = false
     }
 
+    private var tickCursorX = Int.MIN_VALUE
+    private var tickCursorY = Int.MIN_VALUE
+    private var tickIdle = 0
+
     /** Fixed-rate pointer flusher: mouse motion is emitted evenly, not per event. */
     private val pointerTicker = object : Runnable {
         override fun run() {
@@ -228,42 +283,24 @@ class ViewerActivity : AppCompatActivity() {
             val ctrl = s?.controller
             if (s != null && ctrl != null && s.videoWidth > 0) {
                 ctrl.flushPointer(s.videoWidth, s.videoHeight)
-                showCursorAt(ctrl.cursorX(), ctrl.cursorY())
-                showPhoneCursorAt(ctrl.cursorX(), ctrl.cursorY())
-                desktop?.updateHover(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat())
+                val cx = ctrl.cursorX()
+                val cy = ctrl.cursorY()
+                // Redraw hover/cursor only when something changed — or occasionally
+                // while the pointer rests (fullscreen reveal timeouts still need ticks).
+                // Doing updateHover + cursor views 125 times a second for a still
+                // pointer was a constant UI-thread burn while the mouse moved.
+                tickIdle++
+                if (cx != tickCursorX || cy != tickCursorY || tickIdle >= 16) {
+                    tickCursorX = cx
+                    tickCursorY = cy
+                    tickIdle = 0
+                    desktop?.updateHover(cx.toFloat(), cy.toFloat())
+                    showCursorAt(cx, cy)
+                    showPhoneCursorAt(cx, cy)
+                }
             }
             root.postDelayed(this, 8)
         }
-    }
-
-    // A physical mouse works naturally in landscape (the screen then matches the
-    // video's orientation, so the system pointer never runs out of travel). The
-    // portrait layout is designed for touchpad + phone IME. Mouse plugged in ->
-    // landscape; mouse removed -> portrait.
-    private fun hasPhysicalMouse(): Boolean {
-        val im = getSystemService(android.hardware.input.InputManager::class.java) ?: return false
-        return im.inputDeviceIds.any { id ->
-            val d = im.getInputDevice(id) ?: return@any false
-            // Only external (USB / Bluetooth) mice. The built-in sec_touchpad
-            // I2C device also advertises a MOUSE source but is not a user mouse.
-            !d.isVirtual && d.isExternal &&
-                (d.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
-        }
-    }
-
-    private fun applyMouseOrientation() {
-        val target = if (hasPhysicalMouse()) {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-        } else {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
-        if (requestedOrientation != target) requestedOrientation = target
-    }
-
-    private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) = applyMouseOrientation()
-        override fun onInputDeviceRemoved(deviceId: Int) = applyMouseOrientation()
-        override fun onInputDeviceChanged(deviceId: Int) = applyMouseOrientation()
     }
 
     /**
@@ -288,6 +325,23 @@ class ViewerActivity : AppCompatActivity() {
     /** Physical mouse hover / scroll: route into DeX instead of the phone screen. */
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+            dbgGeneric++
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            if ((event.actionMasked == MotionEvent.ACTION_HOVER_ENTER ||
+                    event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) &&
+                nowMs - genLogAt > 400
+            ) {
+                genLogAt = nowMs
+                val c = session?.controller
+                Log.i(
+                    "PadCapture",
+                    "gen action=${event.actionMasked} x=${event.rawX} y=${event.rawY} " +
+                        "cur=${c?.cursorX()},${c?.cursorY()} " +
+                        "hasCapture=${touchpadArea.hasPointerCapture()}"
+                )
+            }
+            // Mouse motion must NOT wake the blacked-out screen: the OLED should stay
+            // dark while only the pointer moves. A finger touch still wakes it.
             val s = session
             if (s != null && s.videoWidth > 0) {
                 val ctrl = s.controller
@@ -317,19 +371,330 @@ class ViewerActivity : AppCompatActivity() {
         return super.dispatchGenericMotionEvent(event)
     }
 
+    // -- Pointer capture (relative mouse) -------------------------------------------
+    // touchpadArea is focusable on purpose: on several builds an unfocused view makes
+    // requestPointerCapture() fail silently while the system pointer still disappears,
+    // which looks exactly like "the mouse is dead".
+
+    private var dbgCaptured = 0
+    private var captureAttempts = 0
+
+    /**
+     * Master switch for the pointer-capture (relative mouse) path.
+     */
+    private val CAPTURE_ENABLED = true
+
+    /** Button currently held in relative mode (guards double press/release). */
+    private var capHeld = 0
+
+    private var capLogAt = 0L
+    private var genLogAt = 0L
+
+    /** Uptime of the last click injected into the virtual display (focus steal clue). */
+    private var lastCapClickAt = 0L
+
+    /**
+     * Releases a captured press whose release got lost when focus (and with it the
+     * capture) was momentarily taken away. Delayed so that a drag survives the short
+     * focus bounce that clicking a window on the virtual display causes.
+     */
+    private val captureReleaseIfHeld = Runnable {
+        if (capHeld == 0 && !capDesktopGesture) return@Runnable
+        if (::touchpadArea.isInitialized && touchpadArea.hasPointerCapture()) {
+            Log.i("PadCapture", "deferred release skipped: capture is back")
+            return@Runnable
+        }
+        Log.i("PadCapture", "deferred release capHeld=$capHeld desktop=$capDesktopGesture")
+        releaseCapturedButton()
+    }
+
+    private fun syncCapture() {
+        if (!CAPTURE_ENABLED) return
+        if (!::touchpadArea.isInitialized || !::root.isInitialized) return
+        if (!hasWindowFocus()) return
+        if (touchpadArea.hasPointerCapture()) return
+        touchpadArea.requestFocus()
+        touchpadArea.requestPointerCapture()
+        captureAttempts++
+        Log.i(
+            "PadCapture",
+            "syncCapture attempt=$captureAttempts hasCapture=${touchpadArea.hasPointerCapture()}"
+        )
+        if (!touchpadArea.hasPointerCapture() && captureAttempts < 8) {
+            root.removeCallbacks(captureRetry)
+            root.postDelayed(captureRetry, 500)
+        }
+    }
+
+    private val captureRetry = Runnable { syncCapture() }
+
+    private var captureHeld = false
+
+    /**
+     * Input focus belongs to one display at a time. When an activity resumes on the
+     * virtual display (the launcher at session start, or any app window the user
+     * opens) the focused display moves there, this window loses focus and the system
+     * drops the pointer capture. If our own display then has NO focused window at
+     * all — an in-app dialog, the IME or the system UI would still be reported as
+     * one — pull the focus back with a shell start of ourselves.
+     */
+    private val captureReclaim = Runnable {
+        if (!CAPTURE_ENABLED || hasWindowFocus()) return@Runnable
+        val s = session ?: return@Runnable
+        val myDisplay = display?.displayId ?: Display.DEFAULT_DISPLAY
+        // A click we just injected into the virtual display is what moved the focused
+        // display there: skip the (expensive) dumpsys check and reclaim right away —
+        // each dismissed step is ~200 ms less time with the capture dropped.
+        val quick = android.os.SystemClock.uptimeMillis() - lastCapClickAt < 1500
+        lifecycleScope.launch {
+            try {
+                var mineNull = quick
+                if (!quick) {
+                    val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        s.shell(
+                            "dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus='",
+                            4000L
+                        )
+                    }
+                    var inMine = false
+                    for (line in out.lineSequence()) {
+                        val m = Regex("Display: mDisplayId=([0-9]+)").find(line)
+                        if (m != null) {
+                            inMine = m.groupValues[1].toInt() == myDisplay
+                            continue
+                        }
+                        if (inMine && line.contains("mCurrentFocus=")) {
+                            mineNull = line.contains("mCurrentFocus=null")
+                            break
+                        }
+                    }
+                }
+                Log.i("PadCapture", "reclaim check display=$myDisplay mineNull=$mineNull quick=$quick")
+                if (mineNull && !hasWindowFocus()) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        s.shell("am start --display $myDisplay -n $packageName/.ViewerActivity", 5000L)
+                    }
+                    Log.i("PadCapture", "reclaimed focus on display $myDisplay")
+                }
+            } catch (e: Exception) {
+                Log.w("PadCapture", "reclaim failed", e)
+            }
+        }
+    }
+
+    /**
+     * The system drops the capture without a focus change in some cases (e.g. a
+     * disappearing overlay window): re-arm as soon as the state flips to lost.
+     */
+    private val captureWatchdog = object : Runnable {
+        override fun run() {
+            if (CAPTURE_ENABLED && ::touchpadArea.isInitialized) {
+                val has = touchpadArea.hasPointerCapture()
+                if (has != captureHeld) {
+                    captureHeld = has
+                    Log.i("PadCapture", "captureHeld=$has")
+                    if (has) {
+                        // The capture is back before the deferred release fired: the
+                        // press survived the focus bounce.
+                        root.removeCallbacks(captureReleaseIfHeld)
+                    }
+                    if (!has && hasWindowFocus()) {
+                        captureAttempts = 0
+                        syncCapture()
+                    }
+                }
+            }
+            root.postDelayed(this, 500)
+        }
+    }
+
+    /** Drops a relative-mode press that can no longer receive its release. */
+    private fun releaseCapturedButton() {
+        if (capHeld == 0 && !capDesktopGesture) return
+        closeCapturedPress(cancelled = true)
+    }
+
+    /** Ends the captured press currently tracked (button or desktop gesture). */
+    private fun closeCapturedPress(cancelled: Boolean) {
+        val s = session
+        val ctrl = s?.controller
+        if (capDesktopGesture) {
+            if (ctrl != null) {
+                desktop?.release(
+                    ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat(), cancelled = cancelled
+                )
+            }
+            capDesktopGesture = false
+            invalidateChrome()
+        } else if (capHeld != 0 && ctrl != null && s != null) {
+            ctrl.buttonRelative(capHeld, false, 0, s.videoWidth, s.videoHeight)
+        }
+        capHeld = 0
+    }
+
+    /** Starts a captured press: desktop chrome first, else the remote app. */
+    private fun startCapturedPress(ctrl: com.magicdex.scrcpy.Controller, vw: Int, vh: Int) {
+        lastCapClickAt = android.os.SystemClock.uptimeMillis()
+        val onChrome = capHeld == MotionEvent.BUTTON_PRIMARY &&
+            desktop?.press(
+                ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat(), padMode = false
+            )?.let { it != DesktopController.PressResult.NONE } == true
+        if (onChrome) {
+            capDesktopGesture = true
+            invalidateChrome()
+        } else {
+            ctrl.buttonRelative(capHeld, true, capHeld, vw, vh)
+        }
+    }
+
+    /** Button held in relative mode that landed on our own desktop chrome (drag/resize). */
+    private var capDesktopGesture = false
+
+    /** Relative deltas from the captured pointer: no screen border, no letterbox gain. */
+    private fun handleCapturedPointer(event: MotionEvent): Boolean {
+        dbgCaptured++
+        val amNow = event.actionMasked
+        val now = android.os.SystemClock.uptimeMillis()
+        if ((amNow != MotionEvent.ACTION_MOVE && amNow != MotionEvent.ACTION_HOVER_MOVE) ||
+            now - capLogAt > 400
+        ) {
+            capLogAt = now
+            Log.i(
+                "PadCapture",
+                "cap action=$amNow x=${event.x} y=${event.y} h=${event.historySize} " +
+                    "bs=${event.buttonState} ab=${event.actionButton}"
+            )
+        }
+        // Mouse motion must not wake the blacked-out screen (same rule as the
+        // absolute path): only a finger touch lights it.
+        val s = session ?: return false
+        val ctrl = s.controller ?: return false
+        if (s.videoWidth == 0 || s.videoHeight == 0) return false
+        val vw = s.videoWidth
+        val vh = s.videoHeight
+        val tw = touchpadArea.width
+        val th = touchpadArea.height
+        when (amNow) {
+            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE -> {
+                // The release may have happened while the capture was momentarily
+                // dropped (the dispatcher then delivers it to nobody, and its hover
+                // re-entry does not carry a button state): sync from buttonState.
+                if (capHeld != 0 && (event.buttonState and capHeld) == 0) {
+                    Log.i("PadCapture", "button went up during gap capHeld=$capHeld")
+                    closeCapturedPress(cancelled = true)
+                }
+                // A batched MotionEvent keeps the older samples in its history; the
+                // event's own x/y is only the last one. Dropping them loses most of
+                // the travel on a slow main thread and makes the leftover sample land
+                // as one big jump.
+                var dx = 0f
+                var dy = 0f
+                for (i in 0 until event.historySize) {
+                    dx += event.getHistoricalX(i)
+                    dy += event.getHistoricalY(i)
+                }
+                dx += event.x
+                dy += event.y
+                ctrl.moveRelative(dx, dy, event.buttonState, vw, vh, tw, th)
+                if (capDesktopGesture) {
+                    if (desktop?.drag(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat()) == false) {
+                        capDesktopGesture = false
+                    }
+                    invalidateChrome()
+                }
+            }
+            // Captured streams deliver both the button-flavoured pair and DOWN/UP;
+            // the `capHeld` guard keeps the two forms from doubling a press.
+            // NB: the first button pressed — whatever it is — arrives as ACTION_DOWN
+            // with actionButton 0 (the button is only in buttonState).
+            MotionEvent.ACTION_DOWN -> {
+                // A DOWN is always a fresh press (the dispatcher only emits it when a
+                // button went up->down). If we still think one is held, its release
+                // was lost in a focus gap — close it first.
+                if (capHeld != 0) {
+                    Log.i("PadCapture", "stale press replaced by new DOWN capHeld=$capHeld")
+                    closeCapturedPress(cancelled = true)
+                }
+                capHeld = buttonOf(event)
+                // The desktop shell has priority over the app, exactly like the
+                // absolute mouse path: title-bar buttons, dragging a window by its
+                // bar and dragging a window edge to resize.
+                startCapturedPress(ctrl, vw, vh)
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                // Some builds send only the button-flavoured pair. After an
+                // ACTION_DOWN the matching BUTTON_PRESS arrives right behind it and
+                // `capHeld` is already set then, so the duplicate is skipped.
+                if (capHeld == 0) {
+                    capHeld = buttonOf(event)
+                    startCapturedPress(ctrl, vw, vh)
+                }
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP -> {
+                if (capHeld != 0 || capDesktopGesture) closeCapturedPress(cancelled = false)
+            }
+            MotionEvent.ACTION_SCROLL ->
+                ctrl.scrollRelative(
+                    event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                    event.getAxisValue(MotionEvent.AXIS_VSCROLL), vw, vh
+                )
+            else -> return false
+        }
+        // Motion events are covered by pointerTicker (8 ms) which redraws hover/cursor
+        // only when the cursor actually moved; doing it for every captured event too
+        // multiplied that work by the mouse's report rate (125-1000 Hz).
+        if (amNow != MotionEvent.ACTION_HOVER_MOVE && amNow != MotionEvent.ACTION_MOVE) {
+            updateCursorViews()
+        }
+        return true
+    }
+
+    /** MotionEvent 的按钮常量与 scrcpy 的 actionButton 编码一致。 */
+    private fun buttonOf(event: MotionEvent): Int {
+        val b = event.actionButton
+        if (b != 0) return b
+        // ACTION_DOWN carries the pressed button only in buttonState (actionButton
+        // is 0 there); the lowest set bit is that button's BUTTON_* constant.
+        val held = event.buttonState
+        if (held != 0) return held and -held
+        return MotionEvent.BUTTON_PRIMARY
+    }
+
+    private fun updateCursorViews() {
+        val ctrl = session?.controller ?: return
+        desktop?.updateHover(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat())
+        showCursorAt(ctrl.cursorX(), ctrl.cursorY())
+        showPhoneCursorAt(ctrl.cursorX(), ctrl.cursorY())
+    }
+
     private var mouseCaptured = false
 
     /** Physical mouse buttons: full event forwarding (all buttons, drag, release). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            !ev.isFromSource(InputDevice.SOURCE_MOUSE)
+        ) {
+            // 按一下黑掉的屏幕必须马上亮：调黑只是把亮度置 0（省电），不是真息屏，
+            // 触摸事件照常送达，所以能在这里第一时间恢复亮度。鼠标不参与点亮。
+            setDimmed(false)
+            armDimTimer()
+        }
+        if (!ev.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (ev.actionMasked == MotionEvent.ACTION_UP ||
+                ev.actionMasked == MotionEvent.ACTION_CANCEL)
+        ) {
+            // Long gestures must not dim mid-way: restart the idle window on release.
+            armDimTimer()
+        }
         if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
             val down = ev.actionMasked == MotionEvent.ACTION_DOWN
             val ending = ev.actionMasked == MotionEvent.ACTION_UP ||
                 ev.actionMasked == MotionEvent.ACTION_CANCEL
-            // Only presses inside the touchpad area start a captured drag, but once
-            // captured every move/up is forwarded regardless of where the pointer
-            // goes — otherwise the remote button could stay pressed forever.
+            // A physical mouse always drives the remote pointer — even a click that
+            // lands on the phone's own bar (键盘 / Win / 桌面 / 触板 / 鼠标) must reach
+            // the remote desktop. The bar is meant to be tapped with a finger.
             if (down && !mouseCaptured) {
-                mouseCaptured = isInTouchpadArea(ev) && !isInUiButton(ev)
+                mouseCaptured = true
             }
             if (mouseCaptured) {
                 val s = session
@@ -356,6 +721,10 @@ class ViewerActivity : AppCompatActivity() {
                         if (desktop?.drag(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat()) == false) {
                             desktopGesture = false
                         }
+                        // Repaint the drag preview immediately: `am task resize` lags by
+                        // an ADB round trip, so waiting for the 120 ms shell ticker makes
+                        // the window feel like it is lagging behind the pointer.
+                        invalidateChrome()
                         if (ending) {
                             desktop?.release(
                                 ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat(),
@@ -381,24 +750,13 @@ class ViewerActivity : AppCompatActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    private fun isInTouchpadArea(ev: MotionEvent): Boolean {
-        val rect = android.graphics.Rect()
-        touchpadArea.getGlobalVisibleRect(rect)
-        return rect.contains(ev.rawX.toInt(), ev.rawY.toInt())
-    }
-
-    private fun isInUiButton(ev: MotionEvent): Boolean {
-        val rect = android.graphics.Rect()
-        for (b in arrayOf<View>(closeButton, launchButton, speedButton, keyboardButton, hotkeyButton)) {
-            b.getGlobalVisibleRect(rect)
-            if (rect.contains(ev.rawX.toInt(), ev.rawY.toInt())) return true
-        }
-        return false
-    }
+    private var cursorMaskShown = -1
+    private var cursorSizePx = 17
 
     /**
      * Draws our own cursor on the external display: virtual displays don't get a
      * system pointer icon, so without this the user can't see where input lands.
+     * The glyph follows the window edge under the pointer (resize arrows).
      */
     private fun showCursorAt(videoX: Int, videoY: Int) {
         val cv = cursorView ?: return
@@ -407,9 +765,35 @@ class ViewerActivity : AppCompatActivity() {
         if (s.videoWidth == 0 || sv.width == 0 || sv.height == 0) return
         val px = videoX.toFloat() * sv.width / s.videoWidth
         val py = videoY.toFloat() * sv.height / s.videoHeight
-        // Hotspot at the arrow tip (top-left of the drawable).
-        cv.x = px - 2f * resources.displayMetrics.density
-        cv.y = py - 2f * resources.displayMetrics.density
+        val mask = desktop?.resizeCursorMask() ?: 0
+        if (mask == 0) {
+            // Hotspot at the arrow tip (top-left of the drawable).
+            cv.x = px - 2f * resources.displayMetrics.density
+            cv.y = py - 2f * resources.displayMetrics.density
+        } else {
+            // The resize glyph is centred on the pointer.
+            cv.x = px - cursorSizePx / 2f
+            cv.y = py - cursorSizePx / 2f
+        }
+        if (mask != cursorMaskShown) {
+            cursorMaskShown = mask
+            if (mask == 0) {
+                cv.setBackgroundResource(R.drawable.cursor_arrow)
+                cv.rotation = 0f
+            } else {
+                cv.setBackgroundResource(R.drawable.cursor_resize)
+                val left = mask and 1 != 0
+                val top = mask and 2 != 0
+                val right = mask and 4 != 0
+                val bottom = mask and 8 != 0
+                cv.rotation = when {
+                    (left || right) && (top || bottom) ->
+                        if ((left && top) || (right && bottom)) 45f else -45f
+                    left || right -> 0f
+                    else -> 90f
+                }
+            }
+        }
         cv.visibility = View.VISIBLE
     }
 
@@ -449,6 +833,12 @@ class ViewerActivity : AppCompatActivity() {
         setContentView(R.layout.activity_viewer)
         root = findViewById(R.id.viewerRoot)
         touchpadArea = findViewById(R.id.touchpadArea)
+        // Focusable + focused is a precondition for pointer capture on some builds.
+        touchpadArea.isFocusable = true
+        touchpadArea.isFocusableInTouchMode = true
+        if (CAPTURE_ENABLED) {
+            touchpadArea.setOnCapturedPointerListener { _, event -> handleCapturedPointer(event) }
+        }
         surfaceView = findViewById(R.id.surfaceView)
         statusText = findViewById(R.id.viewerStatus)
         closeButton = findViewById(R.id.closeButton)
@@ -457,10 +847,18 @@ class ViewerActivity : AppCompatActivity() {
             // Bring the external-screen launcher to the front.
             session?.launchActivity("com.magicdex/.LauncherActivity")
         }
-        speedButton = findViewById(R.id.speedButton)
-        speedButton.setOnClickListener { showSpeedPicker() }
+        padSpeedButton = findViewById(R.id.padSpeedButton)
+        padSpeedButton.setOnClickListener { showPadSpeedPicker() }
+        // Long-press toggles the pointer diagnostic readout (see hudTicker).
+        padSpeedButton.setOnLongClickListener {
+            debugHud?.visibility =
+                if (debugHud?.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            true
+        }
+        mouseSpeedButton = findViewById(R.id.mouseSpeedButton)
+        mouseSpeedButton.setOnClickListener { showMouseSpeedPicker() }
         keyboardButton = findViewById(R.id.keyboardButton)
-        keyboardButton.setOnClickListener { toggleKeyboardAndDim() }
+        keyboardButton.setOnClickListener { toggleKeyboard() }
         hotkeyButton = findViewById(R.id.hotkeyButton)
         hotkeyButton.setOnClickListener { showWinKeyboard() }
         keyboardPanel = findViewById(R.id.keyboardPanel)
@@ -468,6 +866,8 @@ class ViewerActivity : AppCompatActivity() {
         // The touchpad speed setting lives on the controller; apply it before any
         // pointer event so the first gesture already moves at the chosen speed.
         activeSession.controller?.pointerSensitivity = mouseSens
+        mouseSpeed = Prefs.getMouseSpeed(this).coerceIn(0.25f, 1.2f)
+        activeSession.controller?.mouseSpeed = mouseSpeed
 
         // DeX-style shell: title bars + taskbar painted over the video, and the window
         // operations behind them. Only meaningful when the display is freeform.
@@ -485,17 +885,39 @@ class ViewerActivity : AppCompatActivity() {
             desktopOverlay?.visibility = View.GONE
         }
 
-        // Mouse plugged in -> landscape; touchpad-only usage -> portrait.
-        getSystemService(android.hardware.input.InputManager::class.java)
-            ?.registerInputDeviceListener(
-                inputDeviceListener, android.os.Handler(android.os.Looper.getMainLooper())
-            )
-        applyMouseOrientation()
+        // Orientation follows the system / gravity sensor: the pointer path is
+        // relative (and the absolute fallback scales by the touchpad's own size),
+        // so nothing here needs a forced orientation any more.
 
-        // The phone screen dims to black while in use (OLED pixels off); tapping
-        // the keyboard button or the two-finger hold brings it back.
-        root.postDelayed({ if (!keyboardVisible && winKeyboardDialog == null) setDimmed(true) }, 5_000)
+        // Arm the relative-mouse capture (retries until the window has focus).
+        syncCapture()
+
+        // Idle blackout: 5 s after the last finger touch the OLED is dimmed to save
+        // power; any touch (see dispatchTouchEvent) lights it again and re-arms this.
+        armDimTimer()
         root.postDelayed(pointerTicker, 8)
+
+        // Temporary diagnostic readout for the "mouse freezes" report: it shows
+        // whether samples arrive through the captured channel (capEv) or the
+        // fallback (gen), where the pointer sits, and how many frames were sent.
+        debugHud = TextView(this).apply {
+            setTextColor(0xCCFFFFFF.toInt())
+            textSize = 10f
+            setBackgroundColor(0x66000000.toInt())
+            setPadding(8, 4, 8, 4)
+            // Hidden by default: long-press the touchpad-speed button to show it.
+            visibility = View.GONE
+        }
+        root.addView(
+            debugHud,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP or android.view.Gravity.START
+            )
+        )
+        root.postDelayed(hudTicker, 500)
+        root.postDelayed(captureWatchdog, 500)
 
         keyboardInput = findViewById(R.id.keyboardInput)
         // WeChat IME's own Enter is greyed out, so give the input row its own ↵.
@@ -537,7 +959,7 @@ class ViewerActivity : AppCompatActivity() {
         }
         // In edge-to-edge mode the system doesn't resize the window for the IME,
         // so pad the root by the keyboard height to keep the input field visible
-        // above it. Also hide the panel and dim the screen once the IME is gone.
+        // above it. Also hide the panel once the IME is gone.
         root.setOnApplyWindowInsetsListener { _, insets ->
             val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -560,6 +982,8 @@ class ViewerActivity : AppCompatActivity() {
             insets
         }
 
+        // The screen stays on (the touchpad dies once the display sleeps), but
+        // MagicDex no longer dims it to black by itself.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
@@ -575,7 +999,7 @@ class ViewerActivity : AppCompatActivity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surfaceReady = false
                 surfaceGivenToDecoder = false
-                session?.videoDecoder?.clearSurface(holder.surface)
+                session?.clearOutputSurface(holder.surface)
             }
         })
 
@@ -742,7 +1166,7 @@ class ViewerActivity : AppCompatActivity() {
                         if (dx * dx + dy * dy > 60f * 60f) gestureMoved = true
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (!gestureMoved) toggleKeyboardAndDim()
+                        if (!gestureMoved) toggleKeyboard()
                         maxPointers = 0
                         gestureMoved = false
                     }
@@ -833,10 +1257,14 @@ class ViewerActivity : AppCompatActivity() {
                             val onDefault = (display?.displayId ?: Display.DEFAULT_DISPLAY) ==
                                 Display.DEFAULT_DISPLAY
                             if (onDefault) {
-                                // 桌面（应用列表）始终整屏铺满，App 以窗口浮在它上面。
+                                // 桌面（应用列表）整屏铺满，App 以窗口浮在它上面。
+                                // 但桌面必须是自由窗口而不是全屏任务：这台 ROM 上
+                                // 自由窗口任务全是 isAlwaysOnTopFreeform，全屏任务
+                                // 永远盖不过它们 —— 那样最小化（把桌面提到前面）就
+                                // 成了空操作。自由窗口的桌面由 DexShell 拉满全屏。
                                 activeSession.launchActivity(
                                     "com.magicdex/.LauncherActivity",
-                                    fullscreen = true
+                                    fullscreen = false
                                 )
                             }
                         }
@@ -874,6 +1302,10 @@ class ViewerActivity : AppCompatActivity() {
             .filter { d ->
                 d.displayId != Display.DEFAULT_DISPLAY &&
                     d.displayId != myDisplayId &&
+                    // The Flip's cover display reports PRESENTATION too, and after an
+                    // unfold it can win by size — the video then lands on a screen
+                    // nobody is looking at.
+                    d.displayId != COVER_DISPLAY_ID &&
                     !d.name.equals("scrcpy", ignoreCase = true)
             }
             .maxByOrNull { it.width.toLong() * it.height }
@@ -931,7 +1363,8 @@ class ViewerActivity : AppCompatActivity() {
         // Self-drawn cursor: virtual displays don't get a system pointer icon.
         // Use a classic Windows-style arrow (hotspot at the tip).
         val cursor = View(pres.context)
-        val cursorSize = (28 * pres.context.resources.displayMetrics.density).toInt()
+        val cursorSize = (44 * pres.context.resources.displayMetrics.density).toInt()
+        cursorSizePx = cursorSize
         cursor.layoutParams = FrameLayout.LayoutParams(cursorSize, cursorSize)
         cursor.setBackgroundResource(R.drawable.cursor_arrow)
         cursor.visibility = View.GONE
@@ -948,7 +1381,7 @@ class ViewerActivity : AppCompatActivity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 presentationSurfaceReady = false
                 presentationSurfaceGiven = false
-                session?.videoDecoder?.clearSurface(holder.surface)
+                session?.clearOutputSurface(holder.surface)
             }
         })
         // External displays with a touchscreen (e.g. portable monitors) can be
@@ -977,7 +1410,7 @@ class ViewerActivity : AppCompatActivity() {
                     val s = session
                     if (s != null && s.videoWidth > 0) {
                         applyAspectRatio(s.videoWidth, s.videoHeight)
-                        session?.videoDecoder?.setSurface(surfaceView.holder.surface)
+                        session?.setOutputSurface(surfaceView.holder.surface)
                         surfaceGivenToDecoder = true
                         updateStatusVisibility()
                     }
@@ -1004,6 +1437,7 @@ class ViewerActivity : AppCompatActivity() {
         presentation = pres
         presentationSurfaceView = sv
         cursorView = cursor
+        cursorMaskShown = -1
     }
 
     private fun closePresentation() {
@@ -1034,18 +1468,18 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    /** Hands the surface to the decoder once both exist. Idempotent. */
+    /** Hands the surface to the virtual display once both exist. Idempotent. */
     private fun offerSurface() {
-        val decoder = session?.videoDecoder ?: return
+        val s = session ?: return
         val pres = presentation
         if (pres != null) {
             if (presentationSurfaceReady && !presentationSurfaceGiven) {
-                presentationSurfaceView?.let { decoder.setSurface(it.holder.surface) }
+                presentationSurfaceView?.let { s.setOutputSurface(it.holder.surface) }
                 presentationSurfaceGiven = true
             }
         } else {
             if (surfaceReady && !surfaceGivenToDecoder) {
-                decoder.setSurface(surfaceView.holder.surface)
+                s.setOutputSurface(surfaceView.holder.surface)
                 surfaceGivenToDecoder = true
             }
         }
@@ -1172,41 +1606,174 @@ class ViewerActivity : AppCompatActivity() {
 
     /** Physical keyboard: forward every key into DeX (Back keeps working as Back). */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        dbgLastKey = keyCode
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             session?.controller?.sendKeyPress(KeyEvent.KEYCODE_BACK)
             return true
         }
-        // Esc is the desktop-wide "leave fullscreen", like a browser's video player.
+        // Esc is the desktop-wide "leave fullscreen", like a browser's video player —
+        // but only as a bare Esc: with a modifier held it belongs to the remote
+        // (Alt+Esc switches windows there, and Android does not intercept it).
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.repeatCount == 0 &&
-            desktop?.exitFullscreenFromKeyboard() == true
+            event.metaState == 0 && desktop?.exitFullscreenFromKeyboard() == true
         ) {
             return true
         }
         val ctrl = session?.controller ?: return super.onKeyDown(keyCode, event)
-        ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode, event.repeatCount, event.metaState)
+        // Alt+Tab: give it to a remote-desktop app in front (the remote OS does its own
+        // window switching); otherwise cycle our own desktop windows — the system's
+        // Alt+Tab Task Switcher on the virtual display gets stuck there.
+        if (keyCode == KeyEvent.KEYCODE_TAB && event.repeatCount == 0 &&
+            (event.metaState and KeyEvent.META_ALT_ON) != 0 &&
+            !isRemoteDesktopPkg(desktop?.frontPackage())
+        ) {
+            desktop?.cycleWindows()
+            return true
+        }
+        // Only the press is forwarded: the remote OS repeats a held key by itself, and
+        // forwarding Android's repeat frames as well doubled the rate. A repeated
+        // DOWN also re-armed keys whose UP had been lost, which is what made the
+        // remote "stick" on one character.
+        if (event.repeatCount == 0) {
+            keysDown.add(keyCode)
+            ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode, 0, event.metaState)
+        }
         return true
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        val wasDown = keysDown.remove(keyCode)
         if (keyCode == KeyEvent.KEYCODE_BACK) return true
         val ctrl = session?.controller ?: return super.onKeyUp(keyCode, event)
+        // A key we intercepted on the way down (Alt+Tab cycling) must not leave an
+        // orphan UP on the remote.
+        if (!wasDown) return true
         ctrl.sendKeyEvent(KeyEvent.ACTION_UP, keyCode, 0, event.metaState)
         return true
     }
 
-    private fun showSpeedPicker() {
-        val values = arrayOf(0.2f, 0.35f, 0.5f, 0.75f, 1.0f)
-        val labels = arrayOf("0.2（很慢）", "0.35（慢）", "0.5（默认）", "0.75（快）", "1.0（最快）")
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("触摸板速度")
-            .setItems(labels) { _, which ->
-                mouseSens = values[which]
-                Prefs.setMouseSensitivity(this, mouseSens)
-                session?.controller?.pointerSensitivity = mouseSens
+    /** Apps that are remote-desktop clients: Alt+Tab belongs to them, not to us. */
+    private fun isRemoteDesktopPkg(pkg: String?): Boolean {
+        if (pkg == null) return false
+        val p = pkg.lowercase()
+        return p.startsWith("com.greenteng.gtwall") || p.contains("remote") ||
+            p.contains("rdp") || p.contains("vnc") || p.contains("parsec") ||
+            p.contains("teamviewer") || p.contains("sunlogin")
+    }
+
+    /** Keys the remote currently believes are held, so they can always be released. */
+    private val keysDown = mutableSetOf<Int>()
+
+    /**
+     * Sends the missing UP for every key still held. Losing focus (dialog, IME,
+     * another window) swallows the release, and the remote then repeats that key
+     * forever — the "stuck key" symptom.
+     */
+    private fun releaseAllKeys() {
+        if (keysDown.isEmpty()) return
+        val ctrl = session?.controller
+        for (code in keysDown) {
+            ctrl?.sendKeyEvent(KeyEvent.ACTION_UP, code, 0, 0)
+        }
+        keysDown.clear()
+    }
+
+    private fun showPadSpeedPicker() {
+        val values = arrayOf(0.5f, 0.75f, 1.0f, 1.3f, 1.6f, 2.0f)
+        val labels = arrayOf("0.5（慢）", "0.75", "1.0", "1.3", "1.6（快）", "2.0（最快）")
+        showSpeedOverlay("触摸板速度", values, labels, mouseSens) { picked ->
+            mouseSens = picked
+            Prefs.setMouseSensitivity(this, mouseSens)
+            session?.controller?.pointerSensitivity = mouseSens
+        }
+    }
+
+    private fun showMouseSpeedPicker() {
+        // Motion already gets acceleration, so the useful range stops around 1.2;
+        // the old 1.7 / 2.2 tiers were unusably fast.
+        val values = arrayOf(0.25f, 0.4f, 0.6f, 0.8f, 1.0f, 1.2f)
+        val labels = arrayOf(
+            "0.25（很慢）", "0.4", "0.6", "0.8（默认）", "1.0", "1.2（最快）"
+        )
+        showSpeedOverlay("鼠标速度", values, labels, mouseSpeed) { picked ->
+            mouseSpeed = picked
+            Prefs.setMouseSpeed(this, mouseSpeed)
+            session?.controller?.mouseSpeed = mouseSpeed
+        }
+    }
+
+    private var speedOverlay: View? = null
+
+    private fun dismissSpeedOverlay() {
+        speedOverlay?.let { root.removeView(it) }
+        speedOverlay = null
+    }
+
+    /**
+     * Speed chooser drawn inside the viewer window instead of an AlertDialog.
+     *
+     * A dialog is a separate window: showing it steals window focus, which revokes
+     * the pointer capture, and on many builds the capture could not be re-armed
+     * afterwards — picking a speed then left the mouse dead. An in-window overlay
+     * never changes focus, so the capture survives untouched.
+     */
+    private fun showSpeedOverlay(
+        title: String,
+        values: Array<Float>,
+        labels: Array<String>,
+        current: Float,
+        onPick: (Float) -> Unit,
+    ) {
+        dismissSpeedOverlay()
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        val scrim = FrameLayout(this)
+        scrim.isClickable = true
+        scrim.setOnClickListener { dismissSpeedOverlay() }
+
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.setBackgroundColor(0xEE1B2430.toInt())
+        card.setPadding(dp(18), dp(12), dp(18), dp(12))
+
+        val titleView = TextView(this)
+        titleView.text = title
+        titleView.setTextColor(0xFFFFFFFF.toInt())
+        titleView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
+        titleView.setPadding(0, 0, 0, dp(6))
+        card.addView(titleView)
+
+        values.forEachIndexed { i, value ->
+            val row = TextView(this)
+            val selected = kotlin.math.abs(value - current) < 0.001f
+            row.text = if (selected) "${labels[i]}  ✓" else labels[i]
+            row.setTextColor(if (selected) 0xFF6FB3FF.toInt() else 0xFFE9ECF1.toInt())
+            row.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+            row.setPadding(dp(4), dp(10), dp(4), dp(10))
+            row.setOnClickListener {
+                onPick(value)
+                dismissSpeedOverlay()
             }
-            .create()
-        pinToBottom(dialog)
-        dialog.show()
+            card.addView(row)
+        }
+
+        val cardLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        cardLp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        cardLp.bottomMargin = dp(72)
+        scrim.addView(card, cardLp)
+
+        root.addView(
+            scrim,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        speedOverlay = scrim
     }
 
     private fun imeStillVisible(): Boolean {
@@ -1214,7 +1781,7 @@ class ViewerActivity : AppCompatActivity() {
         return insets.isVisible(WindowInsetsCompat.Type.ime())
     }
 
-    private fun toggleKeyboardAndDim() {
+    private fun toggleKeyboard() {
         val imm = getSystemService(InputMethodManager::class.java) ?: return
         if (keyboardVisible) {
             imm.hideSoftInputFromWindow(root.windowToken, 0)
@@ -1367,8 +1934,8 @@ class ViewerActivity : AppCompatActivity() {
      */
     private fun showWinKeyboard() {
         // Coming straight from the system IME: flush whatever was typed, then close
-        // the IME ourselves. Otherwise its "IME closed" listener dims the screen
-        // ~300 ms later and blacks out the open dialog.
+        // the IME ourselves so its "IME closed" listener cannot hide the panel
+        // ~300 ms later while the dialog is open.
         root.removeCallbacks(pasteDebounce)
         runPaste()
         if (keyboardVisible) {
@@ -1783,22 +2350,80 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        getSystemService(android.hardware.input.InputManager::class.java)
-            ?.unregisterInputDeviceListener(inputDeviceListener)
         root.removeCallbacks(pointerTicker)
         root.removeCallbacks(twoFingerHold)
         root.removeCallbacks(padLongPress)
         root.removeCallbacks(desktopTicker)
+        root.removeCallbacks(hudTicker)
+        root.removeCallbacks(captureWatchdog)
+        root.removeCallbacks(captureReclaim)
+        root.removeCallbacks(captureRetry)
+        root.removeCallbacks(captureReleaseIfHeld)
+        root.removeCallbacks(dimRunnable)
         displayManager?.unregisterDisplayListener(displayListener)
         dexShell?.stop()
         closePresentation()
         super.onDestroy()
     }
 
+    override fun onPause() {
+        dismissSpeedOverlay()
+        releaseAllKeys()
+        if (CAPTURE_ENABLED) {
+            // A click into the virtual display pauses this activity for a moment (the
+            // focused display moves there). Do not drop a held button right away: the
+            // deferred release covers a real pause, and a drag survives the bounce.
+            root.removeCallbacks(captureReleaseIfHeld)
+            root.postDelayed(captureReleaseIfHeld, 700)
+        } else {
+            root.removeCallbacks(captureReleaseIfHeld)
+            releaseCapturedButton()
+        }
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // Re-hide the navigation bar after returning from another window.
-        if (hasFocus) hideSystemBars()
+        if (hasFocus) {
+            hideSystemBars()
+            // Capture is dropped whenever another window takes focus; re-arm it.
+            root.removeCallbacks(captureReclaim)
+            captureAttempts = 0
+            syncCapture()
+        } else {
+            // Keys whose UP never arrives (focus moved to a dialog or another window)
+            // must be released or the remote keeps repeating them.
+            releaseAllKeys()
+            desktopGesture = false
+            if (CAPTURE_ENABLED) {
+                // Do not release a captured press right away: a click into the virtual
+                // display moves the focused display there for a moment, and releasing
+                // here would kill every drag-select at its first press. Give the
+                // reclaim a moment; if the capture does not come back, the deferred
+                // release fires so no button stays stuck.
+                root.removeCallbacks(captureReleaseIfHeld)
+                root.postDelayed(captureReleaseIfHeld, 500)
+                root.removeCallbacks(captureReclaim)
+                root.postDelayed(captureReclaim, 20)
+            } else {
+                releaseCapturedButton()
+            }
+        }
+    }
+
+    /**
+     * Fold / unfold / rotation are handled in-place (configChanges), so the view
+     * hierarchy survives while only its size changes. The surfaces are rebuilt,
+     * which needs the video re-pointed, and the pointer delta reference must be
+     * dropped — otherwise the first mouse sample after the change compares against a
+     * position from the old geometry and flings the cursor.
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        session?.controller?.resetMouseReference()
+        closePresentation()
+        refreshPresentation()
     }
 
     private fun hideSystemBars() {

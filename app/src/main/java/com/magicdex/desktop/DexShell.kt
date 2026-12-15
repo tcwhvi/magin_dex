@@ -58,8 +58,11 @@ class DexShell(
     companion object {
         private const val TAG = "DexShell"
 
-        /** Poll interval. Fast enough that a moved window does not look stale. */
+        /** Poll interval while something is changing. */
         private const val POLL_MS = 450L
+
+        /** Poll interval once the task list has been stable for a few rounds. */
+        private const val POLL_IDLE_MS = 1200L
 
         /** Set while chasing a window-manager problem: logs every polled snapshot. */
         private const val VERBOSE = false
@@ -88,24 +91,31 @@ class DexShell(
 
     /** Task ids already given a default window size, so we never fight the user. */
     private val sizedTasks = HashSet<Int>()
+
+    /** Task ids whose bounds were already fitted below the bar / above the dock once. */
+    private val boundsFixed = HashSet<Int>()
     private var cascade = 0
 
     fun addListener(l: () -> Unit) {
         if (!listeners.contains(l)) listeners.add(l)
     }
 
-    fun removeListener(l: () -> Unit) {
-        listeners.remove(l)
-    }
-
     fun start(displayId: Int) {
         targetDisplay = displayId
         if (pollJob != null) return
         pollJob = scope.launch {
+            var last: DexSnapshot? = null
+            var stable = 0
             while (isActive) {
                 val next = readSnapshot()
-                if (next != null) publish(next)
-                delay(POLL_MS)
+                if (next != null) {
+                    if (next == last) stable++ else stable = 0
+                    last = next
+                    publish(next)
+                }
+                // Each poll is a full `dumpsys activity` (~50 ms on the phone's CPU).
+                // Keep it responsive while windows change, back off when nothing does.
+                delay(if (stable >= 3) POLL_IDLE_MS else POLL_MS)
             }
         }
     }
@@ -219,6 +229,7 @@ class DexShell(
     private fun publish(next: DexSnapshot) {
         val currentIds = next.tasks.map { it.taskId }.toHashSet()
         sizedTasks.retainAll(currentIds)
+        boundsFixed.retainAll(currentIds)
 
         // A freshly launched app lands in the freeform default box (a small square in
         // the middle). Give it a desktop-sized window the first time we see it.
@@ -265,6 +276,30 @@ class DexShell(
             }
         }
 
+        // The title bar is painted above the window frame; a window whose top sits
+        // under the bar strip would have the bar painted over the app's own top row
+        // (the system's default freeform bounds start at y=27, the bar is 52 high).
+        // Push such windows down below the strip.
+        val barPx = (next.height * 42f / 1080f).toInt().coerceAtLeast(1)
+        val bottomPx = next.height - (next.height * 68f / 1080f).toInt()
+        for (task in next.tasks) {
+            if (!task.freeform || !task.visible) continue
+            if (task.packageName == context.packageName) continue
+            // Only once per task, on first sight: afterwards the user may drag the
+            // window partly off-screen / over the dock and must not be pulled back.
+            if (!boundsFixed.add(task.taskId)) continue
+            val b = task.bounds
+            var fixed: Rect? = null
+            if (b.top < barPx - 2 && b.height() > barPx + 80) {
+                fixed = Rect(b.left, barPx, b.right, minOf(b.bottom, bottomPx))
+            } else if (b.bottom > bottomPx + 2 && b.height() > 80) {
+                fixed = Rect(b.left, b.top, b.right, bottomPx)
+            }
+            if (fixed != null) {
+                scope.launch { resize(task.taskId, fixed) }
+            }
+        }
+
         if (resized != null) {
             val task = resized
             val step = (next.height * 0.035f).toInt()
@@ -307,16 +342,24 @@ class DexShell(
         exec("am stop-app $packageName")
     }
 
-    /** Starts an app on the DeX display as a freeform window. */
+    /** True while the desktop is in "全屏档" (at least one fullscreen app task). */
+    private fun inFullscreenMode(): Boolean = snapshot.tasks.any {
+        !it.freeform && !it.home && it.packageName != context.packageName && it.visible
+    }
+
+    /** Starts an app on the DeX display as a freeform window (fullscreen in 全屏档). */
     fun launch(packageName: String) {
         val display = targetDisplay
         if (display < 0) return
+        // A freeform window launched while an app is fullscreen would sit in the
+        // always-on-top layer above the fullscreen app; start it fullscreen too.
+        val mode = if (inFullscreenMode()) 1 else 5
         scope.launch {
             try {
                 val component = launchComponent(packageName) ?: return@launch
                 opMutex.withLock {
                     session.shell(
-                        "am start --display $display --windowingMode 5 -n $component",
+                        "am start --display $display --windowingMode $mode -n $component",
                         8000L
                     )
                 }
@@ -357,10 +400,26 @@ class DexShell(
      * it for the normal fullscreen toggle.
      */
     fun enterTrueFullscreen(taskId: Int) {
-        exec(
-            "wm shell desktopmode moveTaskOutOfDesk $taskId; " +
-                "wm shell desktopmode moveTaskToFront $taskId"
-        )
+        // A true-fullscreen task is NOT always-on-top on this ROM, while every freeform
+        // task is (isAlwaysOnTopFreeform). Any freeform window (desktop included) would
+        // paint over the fullscreen app and it would simply vanish. Put the desktop,
+        // the app and every other visible window into the fullscreen layer as well —
+        // then the whole desktop shares one layer and moveTaskToFront decides the
+        // order, so the fullscreen app really is on top and the dock can still switch
+        // to the other apps. `am start --windowingMode 1` does NOT do that; the
+        // moveTaskOutOfDesk shell command works on any freeform task.
+        val home = homeTask()
+        val snap = snapshot
+        val others = snap.tasks.filter {
+            it.visible && !it.home && it.freeform && it.taskId != taskId &&
+                it.packageName != context.packageName
+        }
+        val sb = StringBuilder()
+        if (home != null) sb.append("wm shell desktopmode moveTaskOutOfDesk ${home.taskId}; ")
+        for (o in others) sb.append("wm shell desktopmode moveTaskOutOfDesk ${o.taskId}; ")
+        sb.append("wm shell desktopmode moveTaskOutOfDesk $taskId; ")
+        sb.append("wm shell desktopmode moveTaskToFront $taskId")
+        exec(sb.toString())
     }
 
     /**
@@ -416,7 +475,13 @@ class DexShell(
                     session.shell(
                         "$start; sleep 0.4; " +
                             "am task resize $taskId ${rect.left} ${rect.top} " +
-                            "${rect.right} ${rect.bottom}",
+                            "${rect.right} ${rect.bottom}; " +
+                            // The desktop went fullscreen for the fullscreen app (see
+                            // enterTrueFullscreen); put it back into a freeform window
+                            // so it is always-on-top again, then raise the app above it.
+                            "am start --display $display --windowingMode 5 -n " +
+                            "${context.packageName}/.LauncherActivity; " +
+                            "wm shell desktopmode moveTaskToFront $taskId",
                         12000L
                     )
                 }
@@ -434,15 +499,32 @@ class DexShell(
     /** Brings the desktop (wallpaper + icons) forward, hiding the app windows behind it. */
     fun showHome() {
         val home = homeTask()
-        if (home != null && home.visible) {
+        if (home != null) {
+            // Not `visible`: a desktop behind a fullscreen app is visible=false, and the
+            // am-start fallback below would turn a fullscreen desktop back into a
+            // freeform window (breaking the fullscreen layer).
             toFront(home.taskId)
             return
         }
         val display = targetDisplay
         if (display < 0) return
         exec(
-            "am start --display $display --windowingMode 1 -n " +
+            "am start --display $display --windowingMode 5 -n " +
                 "${context.packageName}/.LauncherActivity"
         )
+    }
+
+    /**
+     * Minimises one task only: the desktop (full-screen) goes to the front covering
+     * everything, then every other window is raised back above it — only [taskId]
+     * stays hidden behind the desktop.
+     */
+    fun minimizeTask(taskId: Int, others: List<Int>) {
+        val home = homeTask() ?: run { showHome(); return }
+        val cmd = StringBuilder("wm shell desktopmode moveTaskToFront ${home.taskId}")
+        for (id in others) {
+            if (id != home.taskId) cmd.append("; wm shell desktopmode moveTaskToFront $id")
+        }
+        exec(cmd.toString())
     }
 }

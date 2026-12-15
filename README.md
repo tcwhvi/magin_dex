@@ -50,7 +50,8 @@ MagicDex 在其之上补了一整套桌面外壳：
   标题栏长按拖窗，双击标题栏最大化 / 还原。
 - **外接鼠标**：相对移动、左右键、滚轮；接上鼠标后界面自动转横屏。
 - **物理键盘**：全部按键转发进桌面，Esc 退出全屏。
-- **显示规格**：跟随外接屏 / 1920×1080 / 2560×1440 / 3840×2160，DPI 与帧率可调。
+- **显示规格**：跟随外接屏 / 1920×1080 / 2560×1440 / 3840×2160，DPI 可调。
+  画面由系统直接合成到外接屏的显示层上（零编解码，没有视频流），刷新率原样直通。
 - **合盖使用**：会话启动后合上手机，外屏整屏变成触摸板（见下）。
 
 ### 合盖使用：外屏就是触摸板
@@ -118,7 +119,8 @@ adb shell settings put global verifier_verify_adb_installs 1
 
 - `app/src/main/java/com/magicdex/desktop/` —— 桌面外壳与窗口管理（`DesktopController`、
   `DexShell`、`DesktopOverlayView`）
-- `app/src/main/java/com/magicdex/scrcpy/` —— 自带的 scrcpy 客户端（视频解码、控制通道、输入引擎）
+- `app/src/main/java/com/magicdex/scrcpy/` —— 控制消息与输入引擎（scrcpy 控制协议格式，`ScrcpySession` / `Controller`）
+- `helper/` —— shell 助手源码（`tf.Helper`：直连虚拟屏 + 输入注入），`helper/build.sh` 打包成 `app/src/main/assets/magicdex-helper.jar`
 - `contracts/touchpad-ux/SPEC.md` —— 触摸板与桌面交互的契约文档
 - `docs/TECHNICAL.md` —— 原理说明（源自上游 localdex）
 
@@ -126,7 +128,7 @@ adb shell settings put global verifier_verify_adb_installs 1
 
 - [libadb-android](https://github.com/MuntashirAkon/libadb-android)（ADB 层移植自
   [anyapk](https://github.com/sam1am/anyapk)）
-- [scrcpy](https://github.com/Genymobile/scrcpy)（服务端随 APK 打包）
+- [scrcpy](https://github.com/Genymobile/scrcpy)（控制消息格式与注入逻辑参考其服务端实现）
 
 ### 协议
 
@@ -184,7 +186,9 @@ recalibration.
   a mouse is connected.
 - **Physical keyboard**: every key is forwarded into the desktop; Esc leaves fullscreen.
 - **Display spec**: follow the external screen / 1920×1080 / 2560×1440 / 3840×2160,
-  with adjustable DPI and frame rate.
+  with adjustable DPI. The system composites the virtual display straight onto the
+  external screen's surface — no encoder, decoder or video stream, and the panel's
+  refresh rate passes through untouched.
 - **Folded use**: once a session is running, close the phone and its cover screen becomes
   a full-screen touchpad (see below).
 
@@ -263,8 +267,10 @@ adb shell settings put global verifier_verify_adb_installs 1
 
 - `app/src/main/java/com/magicdex/desktop/` — desktop shell and window management
   (`DesktopController`, `DexShell`, `DesktopOverlayView`)
-- `app/src/main/java/com/magicdex/scrcpy/` — the bundled scrcpy client (video decoding,
-  control channel, input engine)
+- `app/src/main/java/com/magicdex/scrcpy/` — control messages and input engine
+  (scrcpy control-protocol format, `ScrcpySession` / `Controller`)
+- `helper/` — shell helper source (`tf.Helper`: owns the virtual display and injects
+  input), `helper/build.sh` packages it into `app/src/main/assets/magicdex-helper.jar`
 - `contracts/touchpad-ux/SPEC.md` — the touchpad / desktop interaction contract
 - `docs/TECHNICAL.md` — how it works (from upstream localdex)
 
@@ -272,7 +278,8 @@ adb shell settings put global verifier_verify_adb_installs 1
 
 - [libadb-android](https://github.com/MuntashirAkon/libadb-android) (ADB layer ported
   from [anyapk](https://github.com/sam1am/anyapk))
-- [scrcpy](https://github.com/Genymobile/scrcpy) (server bundled in the APK)
+- [scrcpy](https://github.com/Genymobile/scrcpy) (control message format and injection
+  logic modelled on its server)
 
 ### License
 

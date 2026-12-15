@@ -186,3 +186,17 @@
 - 全屏顶部 10px 悬停会呼出标题栏，若 App 顶部 10px 内有可点击内容，快速划过可能被
   hover 高亮但不会吞点击（只有真正点在标题栏上才消费）。
 - 隐藏任务栏后系统手势返回仍不可用；MagicDex 自身转发 Back，上滑可临时呼出导航栏。
+
+### 验证记录（2026-12-14 深夜 0.0.30：最小化 / 双指右键 / 缩放卡顿 三处回归）
+
+- minimize：桌面此前以 `--windowingMode 1` 全屏任务启动；这台 ROM 上自由窗口任务全是
+  `isAlwaysOnTopFreeform=true`，全屏任务永远盖不过它们，`moveTaskToFront(桌面)` 成了
+  空操作（命令 rc=0、日志正常，窗口不动）。改为桌面以自由窗口启动（windowingMode 5，
+  DexShell 把桌面任务拉满全屏）后：点 — → `moveTaskToFront <桌面 taskId>` → 桌面盖住
+  窗口；任务栏点当前应用图标回桌面、再点图标恢复窗口，往返正常。
+- two-finger-right-click：`padDone` 在 ACTION_POINTER_UP 就置位，而右键在 ACTION_UP
+  才发（`!padDone` 永远为假）。改为在 ACTION_POINTER_UP（双指未移动）时发右键，
+  `padMoved` 改按双指质心判位移；ACTION_UP 只留兜底。实机注入真双指轻点 → Chrome
+  对链接弹出右键菜单；双指滑动不会误弹。
+- resize-drag：拖动中不再每 60ms `am task resize`，只画蓝色预览框；松手后只发一次
+  `am task resize`（实机：拖动期间 0 次，松手 1 次 `222 27 1733 1053`，mBounds 同步）。

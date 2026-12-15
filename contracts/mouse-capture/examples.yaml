@@ -1,0 +1,83 @@
+# mouse-capture 验收例子
+# 运行环境：Flip5（Android 17 / One UI 9）+ MagicDex 虚拟屏会话 + 外置鼠标
+
+- id: capture-on
+  given: 外置鼠标已连接，MagicDex 会话运行中
+  when: 进入 ViewerActivity
+  then:
+    - touchpadArea.hasPointerCapture() 为 true
+    - 手机屏上的系统鼠标箭头消失
+    - 移动鼠标时 MagicDex 光标跟随，可连续滑到视频四角，无"到边卡死"
+
+- id: capture-off-disconnect
+  given: 捕获中
+  when: 拔出/关闭外置鼠标
+  then:
+    - hasPointerCapture() 变为 false
+    - Activity 恢复竖屏，触摸板单指/双指手势正常
+
+- id: speed-independent
+  given: 捕获模式
+  when: 鼠标速度分别为 0.5 / 1.0 / 2.0，移动相同物理距离
+  then:
+    - 指针位移约为 0.5x / 1x / 2x
+    - 触摸板速度设置与行为不变
+
+- id: click
+  given: 捕获模式，光标停在应用按钮上
+  when: 左键单击
+  then:
+    - 应用收到 HOVER_MOVE -> DOWN -> UP，触发一次点击
+    - 不出现移动后误点
+
+- id: drag-window
+  given: 捕获模式，光标在窗口标题栏
+  when: 左键按下并拖动
+  then:
+    - 窗口跟随指针移动（am task resize），不把点击穿透给应用
+    - 松开结束拖动
+
+- id: scroll
+  given: 捕获模式，光标在可滚动列表上
+  when: 滚轮上下滚动
+  then: 列表按方向滚动（sendScroll），无跳动
+
+- id: capture-retry-on-focus
+  given: 捕获中，打开键盘对话框再关闭
+  when: ViewerActivity 重新获得窗口焦点
+  then: 捕获自动恢复，鼠标仍可移动/点击
+
+- id: speed-buttons-separated
+  given: 外置鼠标已连接
+  when: 查看底部按钮栏
+  then:
+    - 同时出现「触板速度」和「鼠标速度」两个按钮
+    - 点「触板速度」只弹触摸板速度档位；点「鼠标速度」只弹鼠标速度档位
+  when2: 拔掉鼠标
+  then2: 「鼠标速度」消失，只剩「触板速度」
+
+- id: screen-dim-wake-on-touch
+  given: ViewerActivity 打开 5 秒以上，屏幕已调黑
+  when: 用手指触摸屏幕任意位置，或移动/点击外置鼠标
+  then:
+    - 屏幕立即恢复亮度
+    - 这一次触摸不会丢，触摸板手势/点击照常生效
+    - 屏幕不真正息屏（keepScreenOn），触摸板始终可用
+
+- id: keyboard-shortcut-aliases
+  given: 物理键盘连接，远程桌面在虚拟屏前台
+  when: 按 F9 / F10
+  then:
+    - F9 在远程触发 Alt+Tab（切换窗口）
+    - F10 在远程触发 Win 单击（打开开始菜单）
+    - F9/F10 本身不会发送到远程
+
+- id: mouse-drag-select
+  given: 外置鼠标连接，远程桌面里打开文本编辑器
+  when: 按住左键拖动
+  then:
+    - 远程 Windows 出现鼠标拖选（文字被选中）
+    - 松开结束选择，不是触摸滑动
+  when2: 按住左键拖动窗口标题栏或文件
+  then2: 远程窗口/文件被拖拽，而不是页面滚动
+

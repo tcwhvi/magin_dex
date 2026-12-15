@@ -2,7 +2,9 @@ package com.magicdex.scrcpy
 
 import android.content.Context
 import android.util.Log
+import android.view.Surface
 import com.magicdex.Adb
+import com.magicdex.SurfaceBridge
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.*
@@ -10,23 +12,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.random.Random
 
 /**
- * One DeX session: starts scrcpy-server on the device (over the device's own wireless
- * debugging), which creates a virtual display, and owns the video/control sockets
- * until stopped.
- *
- * A virtual display shows no preview window on the main screen (unlike an overlay
- * display) and touches no global display settings. On Android 16 QPR2+ / One UI 8.5+
- * such displays default to fullscreen windowing (scrcpy issue #6143), so once the
- * display id is known the session forces it to freeform with
- * `wm set-display-windowing-mode` — giving movable, resizable windows.
+ * One DeX session: starts the MagicDex shell helper (tf.Helper, running as
+ * app_process under the shell uid) which owns a public virtual display and renders
+ * it straight into the Surface the viewer hands over via SurfaceBridge — no video
+ * encoder, decoder or stream in the path. Input events go to the helper's stdin.
  */
 class ScrcpySession(
     private val context: Context,
     private val displaySpec: String,
-    private val maxFps: Int = 60,
     /**
      * DeX 风窗口模式：App 以可拖动/缩放的窗口打开。
      * 需要虚拟屏带系统装饰（标题栏来自 SystemUI），否则窗口没法拖也没法关。
@@ -42,12 +37,8 @@ class ScrcpySession(
     companion object {
         private const val TAG = "ScrcpySession"
 
-        private const val SERVER_ASSET = "scrcpy-server"
-        private const val SERVER_REMOTE_PATH = "/data/local/tmp/magicdex-scrcpy-server.jar"
-        private const val SERVER_VERSION = "5.0.1"
-
-        private const val CONNECT_RETRIES = 40
-        private const val CONNECT_RETRY_DELAY_MS = 250L
+        private const val HELPER_ASSET = "magicdex-helper.jar"
+        private const val HELPER_REMOTE_PATH = "/data/local/tmp/magicdex-helper.jar"
 
         /** The one live session, owned by DexService. */
         @Volatile
@@ -65,11 +56,7 @@ class ScrcpySession(
 
     private var manager: AbsAdbConnectionManager? = null
     private var shellStream: AdbStream? = null
-    private var videoStream: AdbStream? = null
-    private var controlStream: AdbStream? = null
 
-    var videoDecoder: VideoDecoder? = null
-        private set
     var controller: Controller? = null
         private set
 
@@ -101,7 +88,7 @@ class ScrcpySession(
     /** Tail of the server's stdout/stderr, kept for error reporting. */
     private val serverLog = StringBuilder()
 
-    private val displayIdPattern = Regex("New display: .*\\(id=(\\d+)\\)")
+    private val displayIdPattern = Regex("MAGICDEX_DISPLAY (-?\\d+)")
 
     fun start() {
         scope.launch {
@@ -123,10 +110,10 @@ class ScrcpySession(
         }
 
         setStarting("正在准备显示…")
-        // Read into memory (~700 KB): AssetFileDescriptor can't report the size of a
+        // Read into memory (~10 KB): AssetFileDescriptor can't report the size of a
         // compressed asset, and pushFile needs the exact byte count for `head -c`.
-        val serverBytes = context.assets.open(SERVER_ASSET).use { it.readBytes() }
-        Adb.pushFile(manager, serverBytes.inputStream(), serverBytes.size.toLong(), SERVER_REMOTE_PATH)
+        val helperBytes = context.assets.open(HELPER_ASSET).use { it.readBytes() }
+        Adb.pushFile(manager, helperBytes.inputStream(), helperBytes.size.toLong(), HELPER_REMOTE_PATH)
 
         // "启用自由窗口" (a standard developer option). Without it, apps on
         // the DeX display open full screen with no window controls. Takes effect for
@@ -137,55 +124,53 @@ class ScrcpySession(
             Log.w(TAG, "Could not enable freeform windows", e)
         }
 
-        val scid = Random.nextInt(1, Int.MAX_VALUE)
-        val scidHex = String.format("%08x", scid)
-        // Higher resolutions need a higher bitrate to keep desktop text crisp.
-        val specWidth = displaySpec.substringBefore('x').toIntOrNull() ?: 1920
-        val bitRate = when {
-            specWidth >= 3000 -> 24_000_000
-            specWidth >= 1800 -> 16_000_000
-            else -> 8_000_000
-        }
-        val command = "CLASSPATH=$SERVER_REMOTE_PATH app_process / com.genymobile.scrcpy.Server " +
-            "$SERVER_VERSION scid=$scidHex log_level=info " +
-            "video=true audio=false control=true video_codec=h264 video_bit_rate=$bitRate " +
-            "max_fps=$maxFps " +
-            "tunnel_forward=true send_device_meta=false send_dummy_byte=false " +
-            "vd_system_decorations=false new_display=$displaySpec"
+        // "1920x1080/160" -> 1920, 1080, 160
+        val dims = displaySpec.substringBefore('/').split('x')
+        val w = dims.getOrNull(0)?.toIntOrNull() ?: 1920
+        val h = dims.getOrNull(1)?.toIntOrNull() ?: 1080
+        val dpi = displaySpec.substringAfter('/', "160").toIntOrNull() ?: 160
+        videoWidth = w
+        videoHeight = h
 
+        val command = "CLASSPATH=$HELPER_REMOTE_PATH app_process /system/bin tf.Helper $w $h $dpi ${android.os.Process.myPid()}"
         val shell = manager.openStream("shell:$command")
         shellStream = shell
         checkNotStopped(shell)
         startServerLogReader(shell)
 
-        setStarting("正在等待显示…")
-        val socketName = "localabstract:scrcpy_$scidHex"
-        val video = connectWithRetry(manager, socketName)
-        videoStream = video
-        checkNotStopped(video)
-        val control = connectWithRetry(manager, socketName, retries = 8)
-        controlStream = control
-        checkNotStopped(control)
-
-        val decoder = VideoDecoder(
-            input = video.openInputStream(),
-            onVideoSize = { w, h ->
-                videoWidth = w
-                videoHeight = h
-                _state.value = State.Running(w, h, displayId)
-            },
-            onError = { message -> stop(message) },
-            onNeedKeyframe = { controller?.resetVideo() },
-        )
-        videoDecoder = decoder
-        decoder.start()
-
-        val ctrl = Controller(control.openOutputStream(), control.openInputStream())
+        // stdin of the helper carries the control messages; there is no reply stream.
+        val ctrl = Controller(shell.openOutputStream())
         controller = ctrl
         ctrl.start()
+        if (SurfaceBridge.surface != null) ctrl.notifySurfaceChanged()
         Log.i(TAG, "Control stream up")
 
+        // The helper prints its display id within a second or two; without it the
+        // session would hang in "waiting for display" forever.
+        scope.launch {
+            delay(15_000L)
+            if (displayId < 0 && !stopped.get()) {
+                stop("helper 没有创建虚拟屏：\n${serverLogTail()}")
+            }
+        }
+
         setStarting("正在等待显示…")
+    }
+
+    /**
+     * Hands the output surface to the helper: the virtual display renders straight
+     * into it. Called from the viewer whenever a (new) SurfaceView surface appears.
+     */
+    fun setOutputSurface(surface: Surface) {
+        SurfaceBridge.surface = surface
+        controller?.notifySurfaceChanged()
+    }
+
+    /** A viewer surface went away; clear it if it is still the current one. */
+    fun clearOutputSurface(surface: Surface?) {
+        if (surface != null && SurfaceBridge.surface !== surface) return
+        SurfaceBridge.surface = null
+        controller?.notifySurfaceChanged()
     }
 
     /** Starts [packageName] on the DeX virtual display in fullscreen mode. */
@@ -287,29 +272,6 @@ class ScrcpySession(
         }
     }
 
-    private suspend fun connectWithRetry(
-        manager: AbsAdbConnectionManager,
-        socketName: String,
-        retries: Int = CONNECT_RETRIES,
-    ): AdbStream {
-        var lastError: Exception? = null
-        repeat(retries) {
-            try {
-                val stream = withTimeoutOrNull(3000L) {
-                    runInterruptible { manager.openStream(socketName) }
-                }
-                if (stream != null) return stream
-            } catch (e: Exception) {
-                lastError = e
-            }
-            delay(CONNECT_RETRY_DELAY_MS)
-        }
-        throw IOException(
-            "显示未能启动。服务端返回：\n${serverLogTail()}",
-            lastError
-        )
-    }
-
     private fun startServerLogReader(shell: AdbStream) {
         Thread({
             try {
@@ -329,14 +291,24 @@ class ScrcpySession(
             } catch (e: IOException) {
                 // Stream closed on stop; done.
             }
+            if (!stopped.get()) {
+                stop("helper 已退出：\n${serverLogTail()}")
+            }
         }, "magicdex-server-log").start()
     }
 
     private fun parseDisplayId(logChunk: String) {
         if (displayId != -1) return
         val id = displayIdPattern.find(logChunk)?.groupValues?.get(1)?.toIntOrNull() ?: return
+        if (id <= 0) {
+            stop("显示未能启动。helper 返回：\n${serverLogTail()}")
+            return
+        }
         displayId = id
         Log.i(TAG, "Virtual display id: $id")
+        if (_state.value !is State.Stopped) {
+            _state.value = State.Running(videoWidth, videoHeight, id)
+        }
 
         // App-created virtual displays default to fullscreen windowing on this
         // Android generation (scrcpy issue #6143). Remote-desktop style use wants
@@ -383,15 +355,13 @@ class ScrcpySession(
         if (!stopped.compareAndSet(false, true)) return
 
         scope.launch {
-            videoDecoder?.stop()
             controller?.stop()
+            SurfaceBridge.surface = null
 
-            listOf(videoStream, controlStream, shellStream).forEach { stream ->
-                try {
-                    stream?.close()
-                } catch (e: Exception) {
-                    // Best effort.
-                }
+            try {
+                shellStream?.close()
+            } catch (e: Exception) {
+                // Best effort.
             }
 
             try {

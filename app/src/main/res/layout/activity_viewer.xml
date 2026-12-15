@@ -11,6 +11,8 @@
         android:id="@+id/touchpadArea"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
         android:background="@color/black">
 
         <SurfaceView
@@ -72,7 +74,7 @@
                 android:background="#222222"
                 android:hint="打字/语音输入，自动粘贴到远程…"
                 android:imeOptions="actionSend|flagNoExtractUi"
-                android:inputType="textVisiblePassword"
+                android:inputType="text"
                 android:paddingLeft="12dp"
                 android:paddingRight="12dp"
                 android:textColor="@color/white"
@@ -92,7 +94,8 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Always-visible bottom bar. -->
+    <!-- Always-visible bottom bar. Labels are two characters so that five buttons
+         plus the close button still fit on one line in portrait. -->
     <LinearLayout
         android:id="@+id/buttonBar"
         android:layout_width="match_parent"
@@ -108,9 +111,9 @@
             android:layout_height="wrap_content"
             android:alpha="0.85"
             android:background="@drawable/close_button_bg"
-            android:paddingLeft="10dp"
+            android:paddingLeft="9dp"
             android:paddingTop="6dp"
-            android:paddingRight="10dp"
+            android:paddingRight="9dp"
             android:paddingBottom="6dp"
             android:text="键盘"
             android:textColor="@color/white"
@@ -120,14 +123,14 @@
             android:id="@+id/hotkeyButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="6dp"
+            android:layout_marginLeft="5dp"
             android:alpha="0.85"
             android:background="@drawable/close_button_bg"
-            android:paddingLeft="10dp"
+            android:paddingLeft="9dp"
             android:paddingTop="6dp"
-            android:paddingRight="10dp"
+            android:paddingRight="9dp"
             android:paddingBottom="6dp"
-            android:text="Win键盘"
+            android:text="Win"
             android:textColor="@color/white"
             android:textSize="13sp" />
 
@@ -135,29 +138,44 @@
             android:id="@+id/launchButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="6dp"
+            android:layout_marginLeft="5dp"
             android:alpha="0.85"
             android:background="@drawable/close_button_bg"
-            android:paddingLeft="10dp"
+            android:paddingLeft="9dp"
             android:paddingTop="6dp"
-            android:paddingRight="10dp"
+            android:paddingRight="9dp"
             android:paddingBottom="6dp"
             android:text="桌面"
             android:textColor="@color/white"
             android:textSize="13sp" />
 
         <TextView
-            android:id="@+id/speedButton"
+            android:id="@+id/padSpeedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="6dp"
+            android:layout_marginLeft="5dp"
             android:alpha="0.85"
             android:background="@drawable/close_button_bg"
-            android:paddingLeft="10dp"
+            android:paddingLeft="9dp"
             android:paddingTop="6dp"
-            android:paddingRight="10dp"
+            android:paddingRight="9dp"
             android:paddingBottom="6dp"
-            android:text="速度"
+            android:text="触板"
+            android:textColor="@color/white"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/mouseSpeedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="5dp"
+            android:alpha="0.85"
+            android:background="@drawable/close_button_bg"
+            android:paddingLeft="9dp"
+            android:paddingTop="6dp"
+            android:paddingRight="9dp"
+            android:paddingBottom="6dp"
+            android:text="鼠标"
             android:textColor="@color/white"
             android:textSize="13sp" />
 
