@@ -18,17 +18,21 @@ A Samsung DeX–style desktop on your phone — no dock, no computer, no root.
 
 MagicDex 在手机内部创建一块隐藏的虚拟显示器，让应用以**自由窗口**的形式跑在上面，
 再把整块桌面投到外接屏（或眼镜）上，同时提供完整的鼠标 / 键盘交互。
+画面由系统直接合成到外接屏的 Surface 上——没有视频编码 / 解码，也不走视频流，
+刷新率和延迟跟外接屏直通，4K 也不额外吃 CPU。
 
 #### 致敬与来源
 
 本项目基于 [**sam1am/localdex**](https://github.com/sam1am/localdex) 二次开发。
 
-上游实现了最关键、也最难的一步：在设备自身通过无线调试建立 ADB 连接、推送 scrcpy-server、
-创建虚拟显示器并强制为自由窗口模式。**没有上游的工作就没有这个项目。**
+上游实现了最关键、也最难的一步：在设备自身通过无线调试建立 ADB 连接，以 shell 身份
+启动服务端、创建虚拟显示器并强制为自由窗口模式。**没有上游的工作就没有这个项目。**
 
-MagicDex 在其之上补了一整套桌面外壳：
+MagicDex 在其之上补了一整套桌面外壳，并把显示链路换成了零编解码直连：
+自己的 shell 助手（`tf.Helper`）持有虚拟显示器，系统合成结果直接落到外接屏的 Surface 上。
 
 - 桌面本身（壁纸、图标网格、任务栏、应用抽屉）
+- 桌面小组件（AppWidgetHost）与应用快捷方式混排，长按增删、拖动换位
 - 窗口管理（标题栏、拖动、边缘缩放、最大化、边缘吸附、关闭、最小化、真全屏）
 - 触摸板输入引擎（单指移动 / 点击、双指滚动、右键、长按拖窗、抖动与抬手抑制）
 - 外接鼠标（相对移动、按键、滚轮）与物理键盘转发
@@ -43,12 +47,15 @@ MagicDex 在其之上补了一整套桌面外壳：
 
 ### 功能
 
-- **桌面外壳**：壁纸、应用图标网格、任务栏、应用抽屉、时钟。
+- **桌面外壳**：壁纸、应用图标网格、桌面小组件与应用快捷方式混排（可拖动位置、长按增删）、
+  居中任务栏（应用去重）、应用抽屉、时钟与日期。
 - **窗口**：标题栏拖动、四边与四角缩放、最大化（□）、真全屏（⛶）、
   拖到左右边缘吸附半屏、拖到顶部最大化、关闭（✕）、最小化（—）。
+  真全屏是「全屏档」：进入后桌面和当时所有可见窗口一起进全屏层，同一时间只有一个全屏；
+  Esc 或再点 ⛶ 整档退回窗口。
 - **触摸板**：单指移动指针 / 点击，双指滚动，双指轻点右键，
   标题栏长按拖窗，双击标题栏最大化 / 还原。
-- **外接鼠标**：相对移动、左右键、滚轮；接上鼠标后界面自动转横屏。
+- **外接鼠标**：相对移动（指针捕获）、左右键、滚轮；屏幕方向跟随系统自动旋转。
 - **物理键盘**：全部按键转发进桌面，Esc 退出全屏。
 - **显示规格**：跟随外接屏 / 1920×1080 / 2560×1440 / 3840×2160，DPI 可调。
   画面由系统直接合成到外接屏的显示层上（零编解码，没有视频流），刷新率原样直通。
@@ -85,11 +92,14 @@ MagicDex 在其之上补了一整套桌面外壳：
 
 ### 已知限制
 
-1. **真全屏（⛶）是单向门。** 进入真全屏后，本 ROM 上没有任何办法把任务切回自由窗口
-   （`am task resize` / `am task resizeable` / `moveTaskToDesk` / `createDesk` 全部无效或未实现），
-   要回窗口只能关闭应用后从任务栏重开。可逆的「铺满但仍是窗口」请用 □ 最大化。
+1. **真全屏（⛶）是「全屏档」整进整出。** 这台 ROM 上自由窗口永远压在普通全屏之上，
+   窗口和全屏混着放必然乱序，所以进入全屏时桌面和当时所有可见窗口会一起切到全屏层
+   （`wm shell desktopmode moveTaskOutOfDesk`）。档内不能最小化单个窗口、同一时间只能有一个
+   全屏应用；按 Esc 或再点 ⛶ 会整档退回窗口。没有 hand-off activity 的应用（如 Chrome）
+   退出 / 重进全屏时会新建任务重新加载一次；B 站等有 hand-off 的可以原地退出。
+   可逆的「铺满但仍是窗口」请用 □ 最大化。
 2. **部分应用在窗口模式下会禁用自己的全屏按钮。** 应用一旦判定自己处于多窗口环境就会这么做
-   （例如 B 站的播放器全屏按钮在自由窗口下没有任何响应），只有进入真全屏后才可用。
+   （例如 B 站的播放器全屏按钮在自由窗口下没有任何响应），只有进入全屏档后才可用。
 3. **合盖状态无法启动**（Flip 机型）：折叠时系统会把所有界面重定向到外屏，
    虚拟显示器开不起来，需要展开手机。
 4. **音频留在手机**，不会走会话。
@@ -145,19 +155,25 @@ MIT，见 [LICENSE](LICENSE)。上游 [sam1am/localdex](https://github.com/sam1a
 
 MagicDex creates a hidden virtual display inside the phone, lets apps run on it as
 **freeform windows**, mirrors that whole desktop onto an external screen (or glasses),
-and provides full mouse / keyboard interaction.
+and provides full mouse / keyboard interaction. The system composites the desktop
+straight onto the external screen's surface — no video encoder / decoder and no video
+stream, so refresh rate and latency pass through and 4K costs no extra CPU.
 
 #### Credits
 
 This project is a derivative of [**sam1am/localdex**](https://github.com/sam1am/localdex).
 
 Upstream solved the hard part: establishing an ADB connection to the device itself over
-wireless debugging, pushing the scrcpy server, creating a virtual display and forcing it
-into freeform windowing mode. **This project would not exist without that work.**
+wireless debugging, starting a shell-side server, creating a virtual display and forcing
+it into freeform windowing mode. **This project would not exist without that work.**
 
-MagicDex adds a complete desktop shell on top of it:
+MagicDex adds a complete desktop shell on top of it and replaced the display path with a
+zero-transcode one: its own shell helper (`tf.Helper`) owns the virtual display and the
+system composites it directly into the external screen's Surface.
 
 - the desktop itself (wallpaper, icon grid, taskbar, app drawer)
+- desktop widgets (AppWidgetHost) mixed with app shortcuts; drag to rearrange,
+  long-press to add / remove
 - window management (title bars, dragging, edge resizing, maximise, edge snapping,
   close, minimise, true fullscreen)
 - a touchpad input engine (one-finger move / click, two-finger scroll, right click,
@@ -175,15 +191,19 @@ recalibration.
 
 ### Features
 
-- **Desktop shell**: wallpaper, app icon grid, taskbar, app drawer, clock.
+- **Desktop shell**: wallpaper, app icon grid, desktop widgets mixed with app shortcuts
+  (drag to rearrange, long-press to add / remove), centred taskbar (one icon per app),
+  app drawer, clock and date.
 - **Windows**: title-bar dragging, edge and corner resizing, maximise (□),
   true fullscreen (⛶), snap to left / right half by dragging to an edge, maximise by
-  dragging to the top, close (✕), minimise (—).
+  dragging to the top, close (✕), minimise (—). True fullscreen is a "fullscreen tier":
+  the desktop and every visible window move into the fullscreen layer together, only one
+  app is fullscreen at a time, and Esc / ⛶ takes the whole tier back to windows.
 - **Touchpad**: one finger moves the pointer / clicks, two fingers scroll, two-finger tap
   is a right click, long-press a title bar to drag a window, double-click it to
   maximise / restore.
-- **External mouse**: relative motion, buttons, wheel; the UI switches to landscape when
-  a mouse is connected.
+- **External mouse**: relative motion (pointer capture), buttons, wheel; orientation
+  follows the system auto-rotate.
 - **Physical keyboard**: every key is forwarded into the desktop; Esc leaves fullscreen.
 - **Display spec**: follow the external screen / 1920×1080 / 2560×1440 / 3840×2160,
   with adjustable DPI. The system composites the virtual display straight onto the
@@ -229,14 +249,18 @@ and lift-off suppression described in limitation 5 was tuned on exactly this pat
 
 ### Known limitations
 
-1. **True fullscreen (⛶) is a one-way door.** Once a task is in true fullscreen there is
-   no way back to freeform on this ROM — `am task resize`, `am task resizeable`,
-   `moveTaskToDesk` and `createDesk` are all no-ops or unimplemented. To get a window
-   back you have to close the app and reopen it from the taskbar. For a reversible
-   "fill the screen but stay a window", use □ maximise instead.
+1. **True fullscreen (⛶) is an all-in / all-out "fullscreen tier".** On this ROM freeform
+   windows always sit above plain fullscreen tasks, so mixing the two layers breaks the
+   z-order. Entering fullscreen therefore moves the desktop and every visible window into
+   the fullscreen layer together (`wm shell desktopmode moveTaskOutOfDesk`). Inside the
+   tier you cannot minimise a single window and only one app is fullscreen at a time;
+   Esc or ⛶ moves the whole tier back to windows. Apps without a hand-off activity
+   (e.g. Chrome) reload once as a new task when leaving / re-entering fullscreen;
+   Bilibili and similar apps hand off in place. For a reversible "fill the screen but
+   stay a window", use □ maximise.
 2. **Some apps disable their own fullscreen button in windowed mode.** They do this as
    soon as they detect a multi-window environment (Bilibili's player fullscreen button,
-   for example, does nothing in a freeform window). It only works in true fullscreen.
+   for example, does nothing in a freeform window). It only works in the fullscreen tier.
 3. **Cannot start while folded** (Flip devices): folded, the system reroutes every UI to
    the cover display, so the virtual display never comes up. Unfold the phone first.
 4. **Audio stays on the phone**; it is not routed through the session.
