@@ -37,13 +37,19 @@ MagicDex 在其之上补了一整套桌面外壳，并把显示链路换成了�
 - 触摸板输入引擎（单指移动 / 点击、双指滚动、右键、长按拖窗、抖动与抬手抑制）
 - 外接鼠标（相对移动、按键、滚轮）与物理键盘转发
 
-### 测试情况
+### 适用范围与测试情况
 
-在 **Galaxy Z Flip5（美版，One UI 9）** 上开发并测试。
+MagicDex 不依赖三星专属功能，用的都是 Android 框架自带的机制：虚拟显示器、
+自由窗口、`am` / `wm` 命令、无线调试配对。**不需要 root，也不需要专门的底座**；
+外接屏不是必须的——接 DP Alt Mode 显示器 / 眼镜就投到外接屏，没有外接屏也能
+直接在手机上用这块桌面。
 
-原理不依赖 Flip5 的专属硬件，其他支持「虚拟显示器 + 自由窗口」的 Android 机型理论上可用。
-但**输入手感阈值是按 Flip5 的触摸面板实测调出来的**（见"已知限制"第 5 条），
-其他机型可能需要重新标定。
+适用面：**Android 11 及以上**（要有无线调试配对），且系统支持「虚拟显示器 + 自由窗口」
+的机型；原生 / 类原生系统最稳。不同厂商 ROM 对虚拟屏上自由窗口和窗口管理命令的支持
+程度不同，其他机型可能能用但细节要适配。
+
+已在 **Galaxy Z Flip5（美版，One UI 9）** 上开发并实测。**输入手感阈值是按 Flip5 的
+触摸面板实测调出来的**（见"已知限制"第 5 条），换机型后可能需要重新标定。
 
 ### 功能
 
@@ -180,14 +186,21 @@ system composites it directly into the external screen's Surface.
   long-press window drag, jitter and lift-off suppression)
 - external mouse (relative motion, buttons, wheel) and physical keyboard forwarding
 
-### Tested on
+### Scope & tested on
 
-Developed and tested on a **Galaxy Z Flip5 (US model, One UI 9)**.
+MagicDex relies only on stock Android framework mechanisms (virtual displays, freeform
+windows, `am` / `wm` shell commands, wireless-debugging pairing) — nothing
+Samsung-specific, no root, no dock. An external screen is optional: with a DP Alt Mode
+display / glasses the desktop goes there, without one it runs right on the phone.
 
-Nothing in the approach depends on Flip5-specific hardware, so other Android devices that
-support "virtual display + freeform windows" should work. **The input feel thresholds were
-tuned against the Flip5's touch panel** (see limitation 5 below), so other devices may need
-recalibration.
+Requirements: **Android 11+** (wireless debugging pairing) and a system that supports
+virtual displays + freeform windows — stock / near-AOSP ROMs are the safest bet. Vendor
+ROMs differ in how much freeform-on-virtual-display and window shell commands they
+support, so other devices may work with some rough edges.
+
+Developed and tested on a **Galaxy Z Flip5 (US model, One UI 9)**. The input feel
+thresholds were tuned against the Flip5's touch panel (see limitation 5 below), so other
+devices may need recalibration.
 
 ### Features
 
