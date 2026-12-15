@@ -74,9 +74,9 @@ MagicDex 不依赖三星专属功能，用的都是 Android 框架自带的机�
 - 外接屏继续显示桌面，手机**外屏整屏都是触摸板**；
 - 单指点按 = 单击，双指滑动 = 滚轮，双指长按 = 呼出键盘；
 - 外屏默认黑屏省电，呼出键盘时自动点亮；
-- 底部按钮：键盘 / Win 键盘 / 桌面 / 速度 / ✕（停止会话）。
+- 底部按钮：键盘 / Win / 桌面 / 触板 / 鼠标 / ✕（停止会话）。
 
-![合盖后的外屏：整屏触摸板，底部是键盘 / Win 键盘 / 桌面 / 速度 / 停止](docs/images/cover-touchpad.png)
+![触摸板界面：整屏都是触摸板，底部是 键盘 / Win / 桌面 / 触板 / 鼠标 / ✕（停止会话）；合盖后在手机外屏上显示同一个界面](docs/images/cover-touchpad.png)
 
 外接屏上的指针就是由这块外屏的触摸驱动的，抖动与抬手抑制那套逻辑（见"已知限制"第 5 条）
 调的就是这条路。
@@ -140,16 +140,21 @@ adb shell settings put global verifier_verify_adb_installs 1
 - `contracts/touchpad-ux/SPEC.md` —— 触摸板与桌面交互的契约文档
 - `docs/TECHNICAL.md` —— 原理说明（源自上游 localdex）
 
-### 依赖
+### 依赖与致谢
 
-- [libadb-android](https://github.com/MuntashirAkon/libadb-android)（ADB 层移植自
-  [anyapk](https://github.com/sam1am/anyapk)）
-- [scrcpy](https://github.com/Genymobile/scrcpy)（控制消息格式与注入逻辑参考其服务端实现）
+- [libadb-android](https://github.com/MuntashirAkon/libadb-android)：无线调试配对、持久
+  ADB 连接与 shell 流（ADB 封装移植自 [anyapk](https://github.com/sam1am/anyapk)）
+- [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）：控制消息格式与输入注入
+  逻辑移植自其服务端实现；APK 已不再打包 scrcpy-server
+- [sam1am/localdex](https://github.com/sam1am/localdex)：本项目的代码基础（无线调试
+  配对流程、会话框架与最初的显示链路）
 
 ### 协议
 
 MIT，见 [LICENSE](LICENSE)。上游 [sam1am/localdex](https://github.com/sam1am/localdex)
 未声明开源协议，本项目在其基础上二次开发并以 MagicDex 之名发布，LICENSE 中同时保留了上游的署名。
+输入注入与虚拟屏创建部分移植自 scrcpy 服务端，遵循 Apache-2.0 许可
+（https://www.apache.org/licenses/LICENSE-2.0）。
 
 ---
 
@@ -234,9 +239,9 @@ unfolded, then close it:
   a full-screen touchpad**;
 - one-finger tap = click, two-finger slide = scroll, two-finger long-press = keyboard;
 - the cover screen stays black to save power and lights up when the keyboard is summoned;
-- bottom buttons: keyboard / Win keyboard / desktop / speed / ✕ (stop the session).
+- bottom buttons: keyboard / Win / desktop / touchpad / mouse / ✕ (stop the session).
 
-![The cover screen while folded: a full-screen touchpad with keyboard / Win keyboard / desktop / speed / stop along the bottom](docs/images/cover-touchpad.png)
+![Touchpad mode: the whole screen is a touchpad, with keyboard / Win / desktop / touchpad / mouse / ✕ (stop) along the bottom; the same UI shows on the cover screen when folded](docs/images/cover-touchpad.png)
 
 The pointer on the external screen is driven by touches on that cover screen — the jitter
 and lift-off suppression described in limitation 5 was tuned on exactly this path.
@@ -311,15 +316,21 @@ adb shell settings put global verifier_verify_adb_installs 1
 - `contracts/touchpad-ux/SPEC.md` — the touchpad / desktop interaction contract
 - `docs/TECHNICAL.md` — how it works (from upstream localdex)
 
-### Dependencies
+### Dependencies & credits
 
-- [libadb-android](https://github.com/MuntashirAkon/libadb-android) (ADB layer ported
+- [libadb-android](https://github.com/MuntashirAkon/libadb-android): wireless-debugging
+  pairing, the persistent ADB connection and shell streams (the ADB wrapper is ported
   from [anyapk](https://github.com/sam1am/anyapk))
-- [scrcpy](https://github.com/Genymobile/scrcpy) (control message format and injection
-  logic modelled on its server)
+- [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0): the control message format
+  and input-injection logic are ported from its server; the APK no longer bundles
+  scrcpy-server
+- [sam1am/localdex](https://github.com/sam1am/localdex): the code base this project
+  derives from (pairing flow, session framework, original display path)
 
 ### License
 
 MIT — see [LICENSE](LICENSE). Upstream [sam1am/localdex](https://github.com/sam1am/localdex)
 carries no license file; this project is a derivative published under the MagicDex name,
-and the LICENSE keeps the upstream attribution.
+and the LICENSE keeps the upstream attribution. Input injection and virtual-display setup
+are ported from the scrcpy server and remain under the Apache-2.0 license
+(https://www.apache.org/licenses/LICENSE-2.0).
