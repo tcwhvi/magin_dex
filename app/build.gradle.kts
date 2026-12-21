@@ -14,8 +14,8 @@ android {
         // Same reasoning as anyapk: sideloaded app, staying at 30 keeps the pairing
         // and DeX foreground services off the API 34 typed-FGS rules.
         targetSdk = 30
-        versionCode = 60
-        versionName = "0.0.60"
+        versionCode = 71
+        versionName = "0.0.71"
 
         resourceConfigurations += listOf("en")
     }

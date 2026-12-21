@@ -54,8 +54,10 @@ MagicDex 不依赖三星专属功能，用的都是 Android 框架自带的机�
 ### 功能
 
 - **桌面外壳**：壁纸、应用图标网格、桌面小组件与应用快捷方式混排（可拖动位置、长按增删）、
-  居中任务栏（应用去重）、应用抽屉、时钟与日期。小组件按 dp 换算格数与尺寸，
-  1080p / 4K 切换后仍保持相同占屏比例；最小化 / 关闭窗口后标题栏与任务栏图标立即收起。
+  居中任务栏（应用去重 + 右侧安卓三大键：返回 / 主页 / 多任务最近任务面板）、应用抽屉、
+  时钟与日期。小组件按 dp 换算格数与尺寸，1080p / 4K 切换后仍保持相同占屏比例；
+  首帧只画图标和占位块，小组件在首帧后逐个补建，尺寸变化只重排不重建；
+  最小化 / 关闭窗口后标题栏与任务栏图标立即收起。
 - **窗口**：标题栏拖动、四边与四角缩放、最大化（□）、真全屏（⛶）、
   拖到左右边缘吸附半屏、拖到顶部最大化、关闭（✕）、最小化（—）。
   真全屏是「全屏档」，限制较多，见下方 [全屏（⛶）的局限性](#fullscreen-cn)。
@@ -70,9 +72,19 @@ MagicDex 不依赖三星专属功能，用的都是 Android 框架自带的机�
   输入法候选显示在手机屏时，外部键盘按键会点亮 / 续亮手机屏。
 - **显示规格**：跟随外接屏 / 1920×1080 / 2560×1440 / 3840×2160，DPI 可调。
   画面由系统直接合成到外接屏的显示层上（零编解码，没有视频流），刷新率原样直通。
-- **省电调暗**：手机屏 5 秒无操作自动把亮度调到 0（不是真息屏，触摸事件照常送达），
-  触摸 / 输入法候选 / 键盘活动立即点亮并重新计时；内外屏使用同一套明暗逻辑。
-- **合盖使用**：会话启动后合上手机，外屏整屏变成触摸板（见下）。
+- **省电调暗**：手机屏触摸板页 5 秒、状态 / 媒体页 30 秒无操作自动把亮度调到 0（不是真息屏，
+  触摸事件照常送达，媒体播放中也照常熄灭）；触摸 / 输入法候选 / 键盘活动立即点亮并重新计时；
+  内外屏使用同一套明暗逻辑。
+- **手机屏三页模式**：有外接屏时手机屏（含合盖外屏）左下角有三枚模式图标，点按切换
+  **触摸板 / 状态 / 媒体**（当前页高亮）：
+  - **状态**：2 列 × 3 行数据块——手机电量、电池温度 / CPU 温度、外接键盘电量、外接鼠标电量、
+    按键丢包率（输入层去重）/ 输入队列 / 无线调试、外接屏分辨率 / DPI / 刷新率；
+  - **媒体**：控制手机本机媒体——封面 / 歌名 / 歌手 / 进度，播放暂停、上一首 / 下一首、
+    拖动进度 seek、手机媒体音量条；切歌后标题封面跟随更新（通知使用权由会话 shell 自动授予）；
+  - 外屏的图标栏铺满异形屏左下角突出条（背景占满、按钮留边距三等分），内屏是左下角分段胶囊；
+    状态 / 媒体页在外屏与内屏分别排版。
+- **合盖使用**：会话启动后合上手机，外屏整屏变成触摸板（见下）；折叠 / 展开换屏时外接屏
+  Presentation 会自动恢复，不会把桌面画面退回手机屏。
 
 ### 合盖使用：外屏就是触摸板
 
@@ -80,8 +92,9 @@ MagicDex 不依赖三星专属功能，用的都是 Android 框架自带的机�
 
 - 外接屏继续显示桌面，手机**外屏整屏都是触摸板**；
 - 单指点按 = 单击，双指滑动 = 滚轮，双指长按 = 呼出键盘；
-- 内外屏同一套省电逻辑：5 秒无操作自动调暗，触摸立即点亮并重新计时；合盖 / 展开换屏时
-  会清掉上一块屏遗留的调暗状态，按新屏重新计时；
+- 外屏左下角突出条里是 触摸板 / 状态 / 媒体 三枚模式图标，点按切换页面；
+- 内外屏同一套省电逻辑：触摸板 5 秒、状态 / 媒体页 30 秒无操作自动调暗，触摸立即点亮并重新计时；
+  合盖 / 展开换屏时会清掉上一块屏遗留的调暗状态，按新屏重新计时；
 - 底部按钮：键盘 / Win / 桌面 / 触板 / 鼠标 / ✕（停止会话）。
 
 ![触摸板界面：整屏都是触摸板，底部是 键盘 / Win / 桌面 / 触板 / 鼠标 / ✕（停止会话）；合盖后在手机外屏上显示同一个界面](docs/images/cover-touchpad.png)
@@ -240,10 +253,13 @@ devices may need recalibration.
 ### Features
 
 - **Desktop shell**: wallpaper, app icon grid, desktop widgets mixed with app shortcuts
-  (drag to rearrange, long-press to add / remove), centred taskbar (one icon per app),
-  app drawer, clock and date. Widgets span cells and receive their size in dp, so their
-  screen proportion stays the same across 1080p / 4K. Minimising or closing a window
-  removes its title bar and taskbar icon immediately.
+  (drag to rearrange, long-press to add / remove), centred taskbar (one icon per app plus
+  the Android three nav keys on the right: Back / Home / Recents panel), app drawer, clock
+  and date. Widgets span cells and receive their size in dp, so their screen proportion
+  stays the same across 1080p / 4K. The first frame only paints icons and widget
+  placeholders; widgets are created one by one afterwards, and a resize only relayouts
+  existing views. Minimising or closing a window removes its title bar and taskbar icon
+  immediately.
 - **Windows**: title-bar dragging, edge and corner resizing, maximise (□),
   true fullscreen (⛶), snap to left / right half by dragging to an edge, maximise by
   dragging to the top, close (✕), minimise (—). True fullscreen is a "fullscreen tier"
@@ -266,11 +282,27 @@ devices may need recalibration.
   with adjustable DPI. The system composites the virtual display straight onto the
   external screen's surface — no encoder, decoder or video stream, and the panel's
   refresh rate passes through untouched.
-- **Idle dimming**: 5 s without input turns the phone screen brightness to 0 (the display
-  is not actually off, touches still arrive); touch, IME candidates and keyboard activity
-  light it and restart the timer. Inner and cover displays use the same logic.
+- **Idle dimming**: 5 s without input on the touchpad page, 30 s on the status / media
+  pages, turns the phone screen brightness to 0 (the display is not actually off, touches
+  still arrive; media pages dim even while playing); touch, IME candidates and keyboard
+  activity light it and restart the timer. Inner and cover displays use the same logic.
+- **Three phone-screen pages**: with an external screen attached, three mode icons at the
+  bottom-left of the phone screen (including the folded cover screen) switch between
+  **Touchpad / Status / Media** (current page highlighted):
+  - **Status**: a 2 × 3 grid of tiles — battery level, battery / CPU temperature, external
+    keyboard battery, external mouse battery, key drop rate (input-layer dedupe) / input
+    queue / wireless debugging, external display resolution / DPI / refresh rate;
+  - **Media**: controls the phone's own media session — artwork / title / artist /
+    progress, play-pause, previous / next, seek bar and media volume; title and artwork
+    follow track changes (notification access is granted automatically over the session's
+    ADB shell);
+  - on the cover display the rail fills the folder-shaped protruding tab (full background,
+    three evenly divided buttons with side margins); on the inner display it is a
+    segmented pill at the bottom-left; status and media pages have separate layouts for
+    cover and inner screens.
 - **Folded use**: once a session is running, close the phone and its cover screen becomes
-  a full-screen touchpad (see below).
+  a full-screen touchpad (see below); the external Presentation is restored automatically
+  across fold / unfold instead of falling back to the phone screen.
 
 ### Folded: the cover screen is the touchpad
 
@@ -280,9 +312,12 @@ unfolded, then close it:
 - the external screen keeps showing the desktop while the phone's **cover screen becomes
   a full-screen touchpad**;
 - one-finger tap = click, two-finger slide = scroll, two-finger long-press = keyboard;
-- inner and cover displays share one power-saving rule: 5 s idle dims the screen, a touch
-  lights it and restarts the timer; folding / unfolding clears the old screen's dimmed
-  state and restarts the timer for the new screen;
+- the protruding tab at the bottom-left of the cover screen holds the Touchpad / Status /
+  Media mode icons;
+- inner and cover displays share one power-saving rule: 5 s idle on the touchpad page,
+  30 s on status / media pages, dims the screen; a touch lights it and restarts the timer;
+  folding / unfolding clears the old screen's dimmed state and restarts the timer for the
+  new screen;
 - bottom buttons: keyboard / Win / desktop / touchpad / mouse / ✕ (stop the session).
 
 ![Touchpad mode: the whole screen is a touchpad, with keyboard / Win / desktop / touchpad / mouse / ✕ (stop) along the bottom; the same UI shows on the cover screen when folded](docs/images/cover-touchpad.png)

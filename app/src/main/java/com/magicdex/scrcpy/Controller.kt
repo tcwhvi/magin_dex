@@ -118,6 +118,24 @@ class Controller(
     var upCount = 0
         private set
 
+    /** 会话健康面板：已发出的按键事件数（按下 / 抬起 / 组合键里的每一发）。 */
+    @Volatile
+    var keyEvents = 0
+        private set
+
+    /** 输入层拦下的重复按键数；与 [keyEvents] 一起算「按键丢包率」。 */
+    @Volatile
+    var keyDropped = 0
+        private set
+
+    /** 控制消息队列当前积压条数（网络卡顿时会涨）。 */
+    val queueDepth: Int
+        get() = queue.size
+
+    fun recordDroppedKey() {
+        keyDropped++
+    }
+
     @Volatile
     private var running = true
 
@@ -242,6 +260,7 @@ class Controller(
         buffer.putInt(keycode)
         buffer.putInt(repeat)
         buffer.putInt(metaState)
+        keyEvents++
         queue.offer(buffer.array())
     }
 

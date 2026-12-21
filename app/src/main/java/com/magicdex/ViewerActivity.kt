@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.util.Log
 import android.os.SystemClock
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.view.Display
 import android.view.Gravity
@@ -147,21 +148,45 @@ class ViewerActivity : AppCompatActivity() {
 
     private val IDLE_DIM_MS = 5_000L
 
+    /** 状态 / 媒体页的空闲调暗时长（媒体页播放中不自动调暗）。 */
+    private val PAGE_IDLE_DIM_MS = 30_000L
+
     /** Flip 5 cover display id, same value DexService watches for fold state. */
     private val COVER_DISPLAY_ID = 1
 
+    // -- 手机屏三页模式：触摸板 / 状态 / 媒体 -----------------------------------------
+
+    private enum class PhoneMode { TOUCHPAD, STATUS, MEDIA }
+
+    private class ModeItem(val root: View, val icon: ImageView, val label: TextView)
+
+    private var phoneMode = PhoneMode.TOUCHPAD
+    private val modeItems = LinkedHashMap<PhoneMode, ModeItem>()
+    private var modeRailHost: FrameLayout? = null
+    private var modeRail: LinearLayout? = null
+    private var statusPanel: StatusPanel? = null
+    private var mediaPanel: MediaPanel? = null
+
     /**
-     * Idle blackout: the OLED is dimmed to 0 brightness this long after the last
-     * finger touch. Mouse motion deliberately does not count — the screen should stay
-     * dark while only the pointer moves.
+     * Idle blackout: the OLED is dimmed to 0 brightness after the last finger touch.
+     * Mouse motion deliberately does not count — the screen should stay dark while
+     * only the pointer moves. 触摸板 5 秒；状态/媒体页 30 秒（播放中也照常熄灭）。
      */
     private val dimRunnable = Runnable {
-        if (!keyboardVisible && winKeyboardOverlay == null) setDimmed(true)
+        if (keyboardVisible || winKeyboardOverlay != null) return@Runnable
+        setDimmed(true)
+    }
+
+    /** 当前页的空闲调暗时长。 */
+    private fun idleDimMs(): Long = when (phoneMode) {
+        PhoneMode.TOUCHPAD -> IDLE_DIM_MS
+        PhoneMode.STATUS, PhoneMode.MEDIA -> PAGE_IDLE_DIM_MS
     }
 
     private fun armDimTimer() {
         root.removeCallbacks(dimRunnable)
-        root.postDelayed(dimRunnable, IDLE_DIM_MS)
+        val ms = idleDimMs()
+        if (ms > 0) root.postDelayed(dimRunnable, ms)
     }
 
     /** After the finger/mouse rests, pull input focus back to the virtual display. */
@@ -210,12 +235,51 @@ class ViewerActivity : AppCompatActivity() {
             refreshPresentation()
         }
 
-        override fun onDisplayChanged(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            // 折叠 / 展开换屏时外接屏可能只是状态或模式变化（没有 add/remove）。
+            // 以前这里直接忽略：Presentation 被系统关掉或暂时选不到外接屏后，
+            // 画面就永远退回手机屏（内屏或外屏）再也回不到外接屏。
+            val myId = display?.displayId ?: Display.DEFAULT_DISPLAY
+            if (displayId != Display.DEFAULT_DISPLAY &&
+                displayId != COVER_DISPLAY_ID &&
+                displayId != myId
+            ) {
+                refreshPresentation()
+            }
+        }
 
         override fun onDisplayRemoved(displayId: Int) {
             if (displayId == presentationDisplayId) {
-                closePresentation()
+                refreshPresentation()
             }
+        }
+    }
+
+    /** 外接屏 Presentation 失败 / 被系统收起后的重建重试（换屏瞬间外接屏可能暂时不可用）。 */
+    private val presentationRetry = Runnable { refreshPresentation() }
+
+    private fun schedulePresentationRetry() {
+        if (isFinishing || isDestroyed || !::root.isInitialized) return
+        root.removeCallbacks(presentationRetry)
+        root.postDelayed(presentationRetry, 250L)
+    }
+
+    private fun cancelPresentationRetry() {
+        if (::root.isInitialized) root.removeCallbacks(presentationRetry)
+    }
+
+    /** 外接屏候选（不含默认屏、当前屏、外屏、虚拟屏 scrcpy / magicdex）。 */
+    private fun externalCandidates(): List<Display> {
+        val dm = displayManager ?: return emptyList()
+        val myDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
+        val virtualId = session?.displayId ?: -1
+        return dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).filter { d ->
+            d.displayId != Display.DEFAULT_DISPLAY &&
+                d.displayId != myDisplayId &&
+                d.displayId != COVER_DISPLAY_ID &&
+                d.displayId != virtualId &&
+                !d.name.equals("scrcpy", ignoreCase = true) &&
+                !d.name.equals("magicdex", ignoreCase = true)
         }
     }
 
@@ -806,7 +870,7 @@ class ViewerActivity : AppCompatActivity() {
                                 cancelled = ev.actionMasked == MotionEvent.ACTION_CANCEL
                             )
                             desktopGesture = false
-                            desktopOverlay?.invalidate()
+                            invalidateChrome()
                         }
                     } else {
                         ctrl.mouseButtonEvent(
@@ -916,6 +980,9 @@ class ViewerActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_viewer)
         root = findViewById(R.id.viewerRoot)
+        // 外屏折叠后模式图标栏放在 root 底部 padding（突出条）里，默认 clipToPadding=true
+        // 会把这块裁掉；关掉裁剪，突出条里的图标才能画出来、点到。
+        root.clipToPadding = false
         touchpadArea = findViewById(R.id.touchpadArea)
         // Focusable + focused is a precondition for pointer capture on some builds.
         touchpadArea.isFocusable = true
@@ -954,6 +1021,10 @@ class ViewerActivity : AppCompatActivity() {
         if (activeSession.isWindowed) {
             val shell = DexShell(this, activeSession)
             val shellController = DesktopController(this, shell)
+            // 任务栏「返回」键：把返回键注入虚拟屏（和手机返回键同一路径）。
+            shellController.onNavBack = {
+                session?.controller?.sendKeyPress(KeyEvent.KEYCODE_BACK)
+            }
             dexShell = shell
             desktop = shellController
             desktopOverlay?.controller = shellController
@@ -965,6 +1036,7 @@ class ViewerActivity : AppCompatActivity() {
             desktopOverlay?.visibility = View.GONE
         }
         bindRawMouseDesktop()
+        setupPhoneModes(activeSession)
 
         // Orientation follows the system / gravity sensor: the pointer path is
         // relative (and the absolute fallback scales by the touchpad's own size),
@@ -1025,9 +1097,19 @@ class ViewerActivity : AppCompatActivity() {
         root.setOnApplyWindowInsetsListener { _, insets ->
             val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            // 外屏（Flip5 文件夹形异形屏）左下角突出区的高度：把底部按钮栏与触摸板
+            // 留在主屏区域里，突出区整块让给模式切换图标栏（见 layoutModeRail）。
+            val tab = coverTabFrom(
+                insets.displayCutout?.boundingRects, root.width, root.height
+            )
+            val tabBottom = tab?.height() ?: 0
             // Landscape puts the nav buttons on the right edge; portrait at the
             // bottom. Keep the button bar clear of both.
-            root.setPadding(0, 0, bars.right, maxOf(imeInsets.bottom, bars.bottom))
+            root.setPadding(0, 0, bars.right, maxOf(imeInsets.bottom, bars.bottom, tabBottom))
+            // 内屏状态栏（时间 / 电池）在顶部，状态页与媒体页的标题别被它压住。
+            statusPanel?.setTopInset(bars.top)
+            mediaPanel?.setTopInset(bars.top)
+            root.post { layoutModeRail() }
             val imeShown = insets.isVisible(WindowInsetsCompat.Type.ime())
             systemImeShown = imeShown
             // 输入法一露头就点亮（虚拟屏上搜索框拉起的系统输入法候选词显示在手机屏）；
@@ -1080,6 +1162,8 @@ class ViewerActivity : AppCompatActivity() {
         // The whole touchpad area acts as a laptop touchpad. The keyboard row below
         // consumes its own touches.
         touchpadArea.setOnTouchListener { _, event ->
+            // 状态 / 媒体页激活时触摸板不接收触摸（INVISIBLE 之外再加一道保险）。
+            if (phoneMode != PhoneMode.TOUCHPAD) return@setOnTouchListener false
             val s = session ?: return@setOnTouchListener false
             if (s.videoWidth == 0 || touchpadArea.width == 0) return@setOnTouchListener false
             val ctrl = s.controller ?: return@setOnTouchListener false
@@ -1155,7 +1239,7 @@ class ViewerActivity : AppCompatActivity() {
                             padPressArmed = false
                             desktop?.cancelPress()
                             desktopGesture = false
-                            desktopOverlay?.invalidate()
+                            invalidateChrome()
                             swallowed = false
                         }
                         MotionEvent.ACTION_MOVE -> {
@@ -1184,7 +1268,7 @@ class ViewerActivity : AppCompatActivity() {
                                 desktopGesture = false
                                 swallowed = false
                             }
-                            desktopOverlay?.invalidate()
+                            invalidateChrome()
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                             root.removeCallbacks(padLongPress)
@@ -1202,7 +1286,7 @@ class ViewerActivity : AppCompatActivity() {
                                 )
                             }
                             desktopGesture = false
-                            desktopOverlay?.invalidate()
+                            invalidateChrome()
                         }
                     }
                 }
@@ -1379,39 +1463,57 @@ class ViewerActivity : AppCompatActivity() {
         val displays = dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
         // The scrcpy virtual display advertises PRESENTATION too, and so does the
         // Flip's cover display — which reports a scaled-up app size when folded.
-        // Pick the largest candidate so the real external screen wins.
         // Never present onto the display this activity already occupies (folded, that
         // is the cover display): the video belongs on the glasses.
         val myDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
-        val target: Display? = displays
-            .filter { d ->
-                d.displayId != Display.DEFAULT_DISPLAY &&
-                    d.displayId != myDisplayId &&
-                    // The Flip's cover display reports PRESENTATION too, and after an
-                    // unfold it can win by size — the video then lands on a screen
-                    // nobody is looking at.
-                    d.displayId != COVER_DISPLAY_ID &&
-                    !d.name.equals("scrcpy", ignoreCase = true)
-            }
+        val virtualId = session?.displayId ?: -1
+        val candidates = displays.filter { d ->
+            d.displayId != Display.DEFAULT_DISPLAY &&
+                d.displayId != myDisplayId &&
+                d.displayId != COVER_DISPLAY_ID &&
+                d.displayId != virtualId &&
+                !d.name.equals("scrcpy", ignoreCase = true) &&
+                !d.name.equals("magicdex", ignoreCase = true)
+        }
+        // 只选真正点亮且有效的屏：Presentation 在目标屏 STATE_OFF 时 show() 会立刻
+        // 自己 dismiss，随后旧逻辑就把画面退回手机屏了。
+        val target: Display? = candidates
+            .filter { it.isValid && it.state == Display.STATE_ON }
             .maxByOrNull { it.width.toLong() * it.height }
         android.util.Log.i(
             "ViewerActivity",
             "presentation target: " +
-                displays.joinToString { "${it.displayId}:${it.width}x${it.height}:${it.name}" } +
-                " -> " + (target?.displayId ?: "none")
+                displays.joinToString {
+                    "${it.displayId}:${it.width}x${it.height}:${it.state}:${it.name}"
+                } +
+                " -> " + (target?.displayId ?: "none") + " cand=${candidates.size}"
         )
 
         if (target == null) {
+            if (candidates.isNotEmpty()) {
+                // 外接屏还接着，只是换屏瞬间暂时没亮 / 不可用：不要把画面退回手机屏，
+                // 保持现状并定时重试，等它恢复后重新挂上 Presentation。
+                schedulePresentationRetry()
+                updateModeRail()
+                return
+            }
+            // 确实没有外接屏：退回手机屏显示视频（原有逻辑）。
+            cancelPresentationRetry()
             closePresentation()
-            surfaceView.visibility = View.VISIBLE
-            desktopOverlay?.visibility = if (desktop != null) View.VISIBLE else View.GONE
-            updateStatusVisibility()
+            showVideoOnPhone()
+            updateModeRail()
             return
         }
-        if (presentation != null && presentationDisplayId == target.displayId) return
+        cancelPresentationRetry()
+        if (presentation != null && presentationDisplayId == target.displayId) {
+            updateModeRail()
+            return
+        }
 
         closePresentation()
         presentationDisplayId = target.displayId
+        presentationSurfaceReady = false
+        presentationSurfaceGiven = false
 
         // Phone screen no longer shows the video; it becomes the touchpad.
         surfaceView.visibility = View.GONE
@@ -1456,6 +1558,9 @@ class ViewerActivity : AppCompatActivity() {
         container.addView(cursor)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                // 只认当前这次 Presentation 的 surface：旧 Presentation 迟到的回调不能
+                // 把共享的 ready 标志写给新的 SurfaceView。
+                if (presentation !== pres) return
                 // 缓冲 = 视频分辨率，图层铺满 SurfaceView：外接屏 4K 选 1440p/1080p 规格时
                 // 由系统把画面放大铺满，而不是画在 4K 缓冲的左上角一小块里。
                 val s0 = session
@@ -1470,8 +1575,10 @@ class ViewerActivity : AppCompatActivity() {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                presentationSurfaceReady = false
-                presentationSurfaceGiven = false
+                if (presentation === pres) {
+                    presentationSurfaceReady = false
+                    presentationSurfaceGiven = false
+                }
                 session?.clearOutputSurface(holder.surface)
             }
         })
@@ -1483,52 +1590,76 @@ class ViewerActivity : AppCompatActivity() {
             true
         }
         pres.setOnDismissListener {
-            if (presentation === pres) {
-                presentationOverlay = null
-                presentation = null
-                presentationSurfaceView = null
-                cursorView = null
-                presentationSurfaceReady = false
-                presentationSurfaceGiven = false
-                presentationDisplayId = -1
-                // Fall back to showing the video on the phone screen.
-                surfaceView.visibility = View.VISIBLE
-                desktopOverlay?.visibility = if (desktop != null) View.VISIBLE else View.GONE
-                surfaceView.post {
-                    // A replacement presentation may already own the video (this fires
-                    // when folding rebuilds the surfaces); do not steal it back.
-                    if (presentation != null) return@post
-                    val s = session
-                    if (s != null && s.videoWidth > 0) {
-                        applyAspectRatio(s.videoWidth, s.videoHeight)
-                        session?.setOutputSurface(surfaceView.holder.surface)
-                        surfaceGivenToDecoder = true
-                        updateStatusVisibility()
-                    }
-                }
-            }
-        }
-        pres.setContentView(container)
-        try {
-            pres.show()
-        } catch (e: Exception) {
-            // The display vanished between the lookup and show() (e.g. cable
-            // re-plug); just fall back to the phone screen.
-            android.util.Log.w("ViewerPres", "Presentation show failed", e)
+            if (presentation !== pres) return@setOnDismissListener
+            // 系统把外接屏 Presentation 关掉了（换屏 / 外接屏瞬间不可用 / 窗口被系统收起）。
+            presentationOverlay = null
             presentation = null
             presentationSurfaceView = null
             cursorView = null
             presentationSurfaceReady = false
             presentationSurfaceGiven = false
             presentationDisplayId = -1
-            surfaceView.visibility = View.VISIBLE
-            updateStatusVisibility()
-            return
+            if (externalCandidates().isNotEmpty()) {
+                // 外接屏还接着：重建 Presentation，别把画面退回手机屏（内屏或外屏）。
+                android.util.Log.i(
+                    "ViewerActivity",
+                    "presentation dismissed while external display present, retrying"
+                )
+                schedulePresentationRetry()
+            } else {
+                showVideoOnPhone()
+            }
+            updateModeRail()
         }
+        // 先登记再 show：show() 期间 / 之后马上触发的 surface 回调需要看到 presentation。
         presentation = pres
         presentationSurfaceView = sv
         cursorView = cursor
         cursorMaskShown = -1
+        pres.setContentView(container)
+        try {
+            pres.show()
+        } catch (e: Exception) {
+            // 换屏瞬间可能暂时加不上窗口（display 正在切换）；外接屏还在就重试，
+            // 真没外接屏了才退回手机屏。
+            android.util.Log.w("ViewerPres", "Presentation show failed", e)
+            presentation = null
+            presentationOverlay = null
+            presentationSurfaceView = null
+            cursorView = null
+            presentationSurfaceReady = false
+            presentationSurfaceGiven = false
+            presentationDisplayId = -1
+            if (externalCandidates().isNotEmpty()) {
+                schedulePresentationRetry()
+            } else {
+                showVideoOnPhone()
+            }
+            updateModeRail()
+            return
+        }
+        updateModeRail()
+    }
+
+    /** 确实没有外接屏时，把虚拟屏画面退回手机屏显示。 */
+    private fun showVideoOnPhone() {
+        surfaceView.visibility = View.VISIBLE
+        desktopOverlay?.visibility = if (desktop != null) View.VISIBLE else View.GONE
+        updateStatusVisibility()
+        surfaceView.post {
+            // A replacement presentation may already own the video (this fires
+            // when folding rebuilds the surfaces); do not steal it back.
+            if (presentation != null) return@post
+            val s = session
+            if (s != null && s.videoWidth > 0 && surfaceReady &&
+                surfaceView.holder.surface.isValid
+            ) {
+                applyAspectRatio(s.videoWidth, s.videoHeight)
+                s.setOutputSurface(surfaceView.holder.surface)
+                surfaceGivenToDecoder = true
+                updateStatusVisibility()
+            }
+        }
     }
 
     private fun closePresentation() {
@@ -1556,6 +1687,260 @@ class ViewerActivity : AppCompatActivity() {
             if (s != null && s.videoWidth > 0) {
                 statusText.visibility = View.GONE
             }
+        }
+    }
+
+    // -- 手机屏三页模式：触摸板 / 状态 / 媒体 -----------------------------------------
+
+    private fun setupPhoneModes(activeSession: ScrcpySession) {
+        modeRailHost = findViewById(R.id.modeRailHost)
+        modeRail = findViewById(R.id.modeRail)
+        fun item(mode: PhoneMode, rootId: Int, iconId: Int, labelId: Int) {
+            val rootView = findViewById<View>(rootId)
+            val icon = findViewById<ImageView>(iconId)
+            val label = findViewById<TextView>(labelId)
+            rootView.setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                setPhoneMode(mode)
+            }
+            modeItems[mode] = ModeItem(rootView, icon, label)
+        }
+        item(PhoneMode.TOUCHPAD, R.id.modeTouchpad, R.id.modeTouchpadIcon, R.id.modeTouchpadLabel)
+        item(PhoneMode.STATUS, R.id.modeStatus, R.id.modeStatusIcon, R.id.modeStatusLabel)
+        item(PhoneMode.MEDIA, R.id.modeMedia, R.id.modeMediaIcon, R.id.modeMediaLabel)
+
+        // 页面插在桌面壳之上、键盘面板 / 底部按钮栏 / 模式图标栏之下（index 2、3）。
+        val status = StatusPanel(this) { session }
+        status.visibility = View.GONE
+        root.addView(
+            status, 2,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        statusPanel = status
+
+        val media = MediaPanel(this) { session }
+        media.visibility = View.GONE
+        root.addView(
+            media, 3,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        mediaPanel = media
+
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) layoutModeRail()
+        }
+        updateModeRailHighlight()
+        updateModeRail()
+    }
+
+    /** 切页：离开触摸板时清掉进行中的手势 / 屏幕键盘并把输入焦点还给虚拟屏。 */
+    private fun setPhoneMode(mode: PhoneMode) {
+        val target = if (mode != PhoneMode.TOUCHPAD && presentation == null) {
+            PhoneMode.TOUCHPAD
+        } else {
+            mode
+        }
+        if (phoneMode == target) {
+            updateModeRailHighlight()
+            return
+        }
+        if (phoneMode == PhoneMode.TOUCHPAD) {
+            root.removeCallbacks(padLongPress)
+            root.removeCallbacks(twoFingerHold)
+            desktop?.cancelPress()
+            desktopGesture = false
+            padPressArmed = false
+            contentPressArmed = false
+            padHoldFired = false
+            if (keyboardVisible) toggleKeyboard()
+            dismissWinKeyboard()
+            session?.controller?.restoreInputFocus()
+        }
+        phoneMode = target
+        // 状态 / 媒体页激活时触摸板区域保留布局尺寸（指针坐标换算还要用），但不接收触摸。
+        touchpadArea.visibility = if (target == PhoneMode.TOUCHPAD) View.VISIBLE else View.INVISIBLE
+        statusPanel?.visibility = if (target == PhoneMode.STATUS) View.VISIBLE else View.GONE
+        mediaPanel?.visibility = if (target == PhoneMode.MEDIA) View.VISIBLE else View.GONE
+        statusPanel?.setActive(target == PhoneMode.STATUS)
+        mediaPanel?.setActive(target == PhoneMode.MEDIA)
+        if (target == PhoneMode.STATUS) statusPanel?.refreshNow()
+        if (target == PhoneMode.TOUCHPAD) updateStatusVisibility()
+        updateModeRailHighlight()
+        setDimmed(false)
+    }
+
+    /** 有外接屏（presentation 在）才显示模式图标栏；没有就隐藏并强制回触摸板页。 */
+    private fun updateModeRail() {
+        val host = modeRailHost ?: return
+        val show = presentation != null
+        if (!show && phoneMode != PhoneMode.TOUCHPAD) setPhoneMode(PhoneMode.TOUCHPAD)
+        host.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) layoutModeRail()
+        updateModeRailHighlight()
+    }
+
+    /**
+     * Flip5 外屏是文件夹形异形屏（官方分辨率 720×748 / 748×720 @320dpi，约 360×374dp）：
+     * 主显示区约 360×339dp，剩下一条约 35dp 的边条，其中左下角是单独突出的小屏，
+     * 摄像头挖孔占掉其余部分。优先用 DisplayCutout 挖孔矩形反推突出区；检测不到时按
+     * Flip5 实测尺寸兜底：左下角 180dp × 35dp。返回 null 表示不在外屏（内屏 / 其他机型）。
+     */
+    private fun coverTabFrom(rects: List<Rect>?, w: Int, h: Int): Rect? {
+        if (w <= 0 || h <= 0) return null
+        if ((display?.displayId ?: Display.DEFAULT_DISPLAY) != COVER_DISPLAY_ID) return null
+        val density = resources.displayMetrics.density
+        val tol = (6 * density).toInt()
+        var tab: Rect? = null
+        val c = rects
+            ?.filter { it.width() > 0 && it.height() > 0 }
+            ?.maxByOrNull { it.width().toLong() * it.height() }
+        if (c != null) {
+            val touchesBottom = c.bottom >= h - tol
+            val touchesTop = c.top <= tol
+            val touchesLeft = c.left <= tol
+            val touchesRight = c.right >= w - tol
+            tab = when {
+                // 挖孔在右下角 → 左下角横条突出区
+                touchesBottom && touchesRight && c.left > w / 4 ->
+                    Rect(0, c.top, c.left, h)
+                // 挖孔在左下角 → 右下角横条突出区
+                touchesBottom && touchesLeft && c.right < w * 3 / 4 ->
+                    Rect(c.right, c.top, w, h)
+                // 挖孔在左上角竖条 → 左下角竖条突出区
+                touchesTop && touchesLeft && c.bottom < h * 3 / 4 ->
+                    Rect(0, c.bottom, c.right, h)
+                // 挖孔在右上角竖条 → 右下角竖条突出区
+                touchesTop && touchesRight && c.bottom < h * 3 / 4 ->
+                    Rect(c.left, c.bottom, w, h)
+                else -> null
+            }
+        }
+        if (tab == null) {
+            // 折叠后三星可能把搬到外屏的任务放进兼容缩放沙箱：窗口逻辑尺寸
+            // 1282×1234 @480dpi 再按 0.5833 缩到物理 748×720，且 inset 不报 cutout。
+            // 按物理屏比例换算突出条：物理 748×720 里左下角是 Rect(0,654 - 379,720)。
+            val mode = display?.mode
+            val pw = mode?.physicalWidth ?: 748
+            val ph = mode?.physicalHeight ?: 720
+            val scale = w.toFloat() / pw
+            val expectedH = ph * scale
+            if (h >= expectedH - 2) {
+                val tabW = (w * 379f / 748f).toInt()
+                val tabH = (h * 66f / 720f).toInt()
+                tab = Rect(0, h - tabH, minOf(w, tabW), h)
+            } else {
+                // 窗口没铺到底（底部突出条被系统切走）：按 180dp × 35dp 兜底
+                val tabW = minOf(w, (180 * density).toInt())
+                val tabH = minOf(h / 3, (35 * density).toInt())
+                tab = Rect(0, h - tabH, tabW, h)
+            }
+        }
+        return tab
+    }
+
+    private fun layoutModeRail() {
+        val host = modeRailHost ?: return
+        if (host.visibility != View.VISIBLE) return
+        val w = root.width
+        val h = root.height
+        if (w == 0 || h == 0) return
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        val lp = host.layoutParams as FrameLayout.LayoutParams
+        val rail = modeRail
+        val cutout = root.rootWindowInsets?.displayCutout
+        val tab = coverTabFrom(cutout?.boundingRects, w, h)
+        if (tab != null) {
+            // 外屏：图标栏塞进异形屏的突出条里，按突出条尺寸压缩按钮（突出条只有 35dp 高）
+            val horizontal = tab.width() >= tab.height()
+            val tabWdp = (tab.width() / density).toInt()
+            val tabHdp = (tab.height() / density).toInt()
+            val itemWdp: Int
+            val itemHdp: Int
+            if (horizontal) {
+                itemWdp = minOf(38, tabWdp / 3 - 4).coerceAtLeast(26)
+                itemHdp = minOf(34, tabHdp - 2).coerceAtLeast(24)
+            } else {
+                itemWdp = minOf(38, tabWdp - 4).coerceAtLeast(26)
+                itemHdp = minOf(34, tabHdp / 3 - 2).coerceAtLeast(24)
+            }
+            val showLabel = itemHdp >= 28 && itemWdp >= 30
+            val big = itemHdp >= 32 && itemWdp >= 34
+            val iconDp = if (big) 19 else if (itemHdp >= 30) 18 else 15
+            val labelSp = if (big) 8.5f else if (itemHdp >= 30) 8f else 7.5f
+            rail?.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            rail?.setPadding(dp(1), dp(1), dp(1), dp(1))
+            // 背景占满整块异形突出条，但每枚按钮留左右边距，三等分居中不顶到屏边。
+            rail?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            val gap = dp(8)
+            for (item in modeItems.values) {
+                item.root.layoutParams = if (horizontal) {
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                        leftMargin = gap
+                        rightMargin = gap
+                    }
+                } else {
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                        topMargin = gap
+                        bottomMargin = gap
+                    }
+                }
+                item.icon.layoutParams = LinearLayout.LayoutParams(dp(iconDp), dp(iconDp))
+                item.label.visibility = if (showLabel) View.VISIBLE else View.GONE
+                item.label.textSize = labelSp
+            }
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.width = tab.width()
+            lp.height = tab.height()
+            lp.leftMargin = tab.left
+            lp.topMargin = tab.top
+            lp.bottomMargin = 0
+        } else {
+            // 内屏：左下角、底部按钮栏上方，分段胶囊样式
+            rail?.orientation = LinearLayout.HORIZONTAL
+            rail?.setPadding(dp(3), dp(3), dp(3), dp(3))
+            rail?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+            for (item in modeItems.values) {
+                item.root.layoutParams = LinearLayout.LayoutParams(dp(66), dp(44))
+                item.icon.layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+                item.label.visibility = View.VISIBLE
+                item.label.textSize = 10f
+            }
+            lp.gravity = Gravity.BOTTOM or Gravity.START
+            lp.width = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.leftMargin = dp(14) + (cutout?.safeInsetLeft ?: 0)
+            lp.bottomMargin = dp(64)
+            lp.topMargin = 0
+        }
+        host.layoutParams = lp
+        Log.i(
+            "ModeRail",
+            "display=${display?.displayId} ${w}x$h density=$density cutout=${cutout?.boundingRects} " +
+                "tab=$tab lp=gravity:${lp.gravity} l=${lp.leftMargin} t=${lp.topMargin} " +
+                "b=${lp.bottomMargin} ${lp.width}x${lp.height}"
+        )
+    }
+
+    private fun updateModeRailHighlight() {
+        val selectedColor = 0xFF6FB3FF.toInt()
+        val normalColor = 0xFFB9C2CE.toInt()
+        for ((mode, item) in modeItems) {
+            val selected = mode == phoneMode
+            item.icon.setColorFilter(if (selected) selectedColor else normalColor)
+            item.label.setTextColor(if (selected) selectedColor else normalColor)
+            item.root.setBackgroundResource(if (selected) R.drawable.mode_item_active_bg else 0)
         }
     }
 
@@ -1706,8 +2091,30 @@ class ViewerActivity : AppCompatActivity() {
         return event.keyCode != KeyEvent.KEYCODE_UNKNOWN
     }
 
+    /** 上一次物理按键按下的 keyCode / 时刻 / 是否已收到抬起，用于拦截重复 DOWN。 */
+    private var lastHwDownCode = -1
+    private var lastHwDownAt = 0L
+    private var lastHwDownReleased = true
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (isHardwareKeyEvent(event)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val now = SystemClock.uptimeMillis()
+                if (event.keyCode == lastHwDownCode && !lastHwDownReleased &&
+                    now - lastHwDownAt in 0..25
+                ) {
+                    // 同一按键还没抬起又收到一次按下（输入链路抖动导致的重复事件）：
+                    // 拦下并计入「按键丢包率」；正常连击（先抬起再按下）不受影响。
+                    session?.controller?.recordDroppedKey()
+                    Log.i("KbdPath", "drop duplicate down code=${event.keyCode} dt=${now - lastHwDownAt}")
+                    return true
+                }
+                lastHwDownCode = event.keyCode
+                lastHwDownAt = now
+                lastHwDownReleased = false
+            } else if (event.action == KeyEvent.ACTION_UP && event.keyCode == lastHwDownCode) {
+                lastHwDownReleased = true
+            }
             Log.i(
                 "KbdPath",
                 "hw action=${event.action} code=${event.keyCode} meta=0x${Integer.toHexString(event.metaState)} " +
@@ -2536,9 +2943,27 @@ class ViewerActivity : AppCompatActivity() {
             armDimTimer()
         }
         refreshPresentation()
+        // 折叠 / 展开可能重建过 Surface 或换过 Activity 实例：确认当前 Presentation
+        // 的 surface 还挂在虚拟屏上（另一个实例可能中途接管过输出 surface）。
+        if (presentation != null && presentationSurfaceReady) {
+            presentationSurfaceGiven = false
+            offerSurface()
+        }
+        statusPanel?.onDisplayChanged()
+        mediaPanel?.onDisplayChanged()
+        root.post { layoutModeRail() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::root.isInitialized) root.post { refreshPresentation() }
     }
 
     override fun onDestroy() {
+        cancelPresentationRetry()
+        statusPanel?.setActive(false)
+        mediaPanel?.setActive(false)
         root.removeCallbacks(pointerTicker)
         root.removeCallbacks(twoFingerHold)
         root.removeCallbacks(padLongPress)
@@ -2618,11 +3043,21 @@ class ViewerActivity : AppCompatActivity() {
         session?.controller?.resetMouseReference()
         closePresentation()
         refreshPresentation()
+        statusPanel?.onDisplayChanged()
+        mediaPanel?.onDisplayChanged()
+        root.post { layoutModeRail() }
     }
 
     private fun hideSystemBars() {
         // Edge-to-edge only; the IME/inset listener pads the root manually.
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // 折叠后三星会把搬到外屏的旧任务放进「兼容缩放沙箱」（逻辑 1282×1234 @480dpi
+        // 再缩到 748×720 物理屏），默认窗口会被切掉底部 66px 的异形突出条。
+        // ALWAYS 让窗口铺进挖孔/底部条区域，突出条才画得到模式图标。
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
         // The touchpad is the whole screen: hide the navigation bar and give the
         // space to the pad (swipe up from the bottom edge to reveal it temporarily).
         WindowInsetsControllerCompat(window, window.decorView).apply {

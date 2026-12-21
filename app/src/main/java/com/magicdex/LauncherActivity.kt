@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
@@ -26,6 +27,7 @@ import android.app.AlertDialog
 import com.magicdex.scrcpy.ScrcpySession
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -106,6 +108,15 @@ class LauncherActivity : Activity() {
     private var layoutH = 0
     private var layoutDensity = 0f
 
+    /** 小组件是否已经补建完（首帧只放图标和占位，不阻塞启动）。 */
+    private var widgetsBuilt = false
+    private val widgetBuildRunnable = Runnable { buildWidgetsNow() }
+
+    /** 图标缓存 + 固定线程池：替代每个图标起一个线程，resize 后也不用重新加载。 */
+    private val iconCache = HashMap<String, android.graphics.drawable.Drawable?>()
+    private val iconWaiters = HashMap<String, MutableList<ImageView>>()
+    private val iconExecutor = Executors.newFixedThreadPool(3)
+
     /**
      * 按桌面实际像素尺寸与密度重算网格几何。会话启动时 LauncherActivity 的窗口先是
      * 系统 freeform 默认的 1920×1080（即使目标屏是 4K），随后才被 DexShell 拉满整屏，
@@ -128,10 +139,11 @@ class LauncherActivity : Activity() {
         return true
     }
 
-    /** 桌面可视区域发生尺寸变化（自由窗口被外部拉大/还原）时兜底重算并重排。 */
+    /** 桌面可视区域发生尺寸变化（自由窗口被外部拉大/还原）时只重排，不重建小组件。 */
     private fun onDeskSize(w: Int, h: Int) {
         if (!updateMetrics(w, h, resources.displayMetrics.density)) return
-        render()
+        relayoutItems()
+        if (!widgetsBuilt) scheduleWidgets(200L)
     }
 
     /** AppWidget 的 minWidth/minHeight 与 OPTION_* 都是 dp：网格单元也换算成 dp。 */
@@ -188,10 +200,14 @@ class LauncherActivity : Activity() {
 
         load()
         render()
+        // 小组件推迟到首帧之后补建：首次会话 provider 冷启动很慢，不能挡住图标和首帧。
+        scheduleWidgets(300L)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        desk.removeCallbacks(widgetBuildRunnable)
+        iconExecutor.shutdownNow()
         host.stopListening()
         super.onDestroy()
     }
@@ -200,12 +216,17 @@ class LauncherActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         val metrics = resources.displayMetrics
         if (updateMetrics(metrics.widthPixels, metrics.heightPixels, metrics.density)) {
-            render()
+            relayoutItems()
+            if (!widgetsBuilt) scheduleWidgets(200L)
         }
     }
 
     // -- Rendering ------------------------------------------------------------------
 
+    /**
+     * 首帧渲染：只建应用图标和小组件占位块，主线程不被 host.createView 阻塞；
+     * 小组件由 [scheduleWidgets] 在首帧后逐个补建。
+     */
     private fun render() {
         desk.removeAllViews()
         desk.addView(
@@ -225,18 +246,98 @@ class LauncherActivity : Activity() {
         }
         updateHint()
 
-        val gap = (cellW * 0.04f).toInt()
         for (it in items) {
             val v = when (it.kind) {
-                "widget" -> buildWidgetView(it)
+                "widget" -> if (widgetsBuilt) buildWidgetView(it) else buildWidgetPlaceholder()
                 else -> buildAppView(it)
             } ?: continue
-            val lp = FrameLayout.LayoutParams(it.cw * cellW - gap, it.ch * cellH - gap)
-            lp.leftMargin = padX + it.cx * cellW + gap / 2
-            lp.topMargin = padTop + it.cy * cellH + gap / 2
-            desk.addView(v, lp)
+            desk.addView(v, itemLayoutParams(it))
             it.view = v
         }
+    }
+
+    private fun itemLayoutParams(it: Item): FrameLayout.LayoutParams {
+        val gap = (cellW * 0.04f).toInt()
+        val lp = FrameLayout.LayoutParams(it.cw * cellW - gap, it.ch * cellH - gap)
+        lp.leftMargin = padX + it.cx * cellW + gap / 2
+        lp.topMargin = padTop + it.cy * cellH + gap / 2
+        return lp
+    }
+
+    /** 小组件占位块：浅色圆角矩形，等真正的 widget view 建好后原地替换。 */
+    private fun buildWidgetPlaceholder(): View {
+        val d = resources.displayMetrics.density
+        return View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 24f * d
+                setColor(0x1AFFFFFF)
+                setStroke((1 * d).toInt(), 0x22FFFFFF)
+            }
+        }
+    }
+
+    /** 尺寸/密度变化后只改已有 view 的几何与小组件 options，不销毁重建。 */
+    private fun relayoutItems() {
+        val gap = (cellW * 0.04f).toInt()
+        val iconSize = min(cellW * 0.62f, cellH * 0.55f).toInt().coerceAtLeast(24)
+        val labelSize = (cellH * 0.14f).coerceIn(10f, 28f)
+        for (it in items) {
+            val v = it.view ?: continue
+            val lp = v.layoutParams as? FrameLayout.LayoutParams ?: itemLayoutParams(it)
+            lp.width = it.cw * cellW - gap
+            lp.height = it.ch * cellH - gap
+            lp.leftMargin = padX + it.cx * cellW + gap / 2
+            lp.topMargin = padTop + it.cy * cellH + gap / 2
+            v.layoutParams = lp
+            if (it.kind == "widget") {
+                if (widgetsBuilt) updateWidgetOptions(it)
+            } else if (v is ViewGroup && v.childCount >= 2) {
+                val icon = v.getChildAt(0)
+                val ilp = icon.layoutParams
+                ilp.width = iconSize
+                ilp.height = iconSize
+                icon.layoutParams = ilp
+                (v.getChildAt(1) as? TextView)?.setTextSize(
+                    TypedValue.COMPLEX_UNIT_PX, labelSize
+                )
+            }
+        }
+    }
+
+    private fun scheduleWidgets(delayMs: Long) {
+        if (widgetsBuilt) return
+        desk.removeCallbacks(widgetBuildRunnable)
+        desk.postDelayed(widgetBuildRunnable, delayMs)
+    }
+
+    /** 首帧之后逐个补建小组件：每个之间 post 一帧，主线程有机会处理输入和绘制。 */
+    private fun buildWidgetsNow() {
+        if (widgetsBuilt || isFinishing || isDestroyed) return
+        widgetsBuilt = true
+        buildNextWidget(0)
+    }
+
+    private fun buildNextWidget(start: Int) {
+        if (isFinishing || isDestroyed) return
+        val list = items.filter { it.kind == "widget" }
+        if (start >= list.size) return
+        val it = list[start]
+        val real = buildWidgetView(it)
+        if (real != null) {
+            val old = it.view
+            val lp = old?.layoutParams as? FrameLayout.LayoutParams ?: itemLayoutParams(it)
+            if (old != null && old.parent === desk) {
+                val idx = desk.indexOfChild(old)
+                desk.removeView(old)
+                desk.addView(real, idx.coerceAtLeast(0), lp)
+            } else {
+                if (old != null) desk.removeView(old)
+                desk.addView(real, lp)
+            }
+            it.view = real
+        }
+        desk.post { buildNextWidget(start + 1) }
     }
 
     private fun updateHint() {
@@ -249,11 +350,7 @@ class LauncherActivity : Activity() {
             "widget" -> buildWidgetView(it)
             else -> buildAppView(it)
         } ?: return
-        val gap = (cellW * 0.04f).toInt()
-        val lp = FrameLayout.LayoutParams(it.cw * cellW - gap, it.ch * cellH - gap)
-        lp.leftMargin = padX + it.cx * cellW + gap / 2
-        lp.topMargin = padTop + it.cy * cellH + gap / 2
-        desk.addView(v, lp)
+        desk.addView(v, itemLayoutParams(it))
         it.view = v
         updateHint()
     }
@@ -267,14 +364,24 @@ class LauncherActivity : Activity() {
 
     private fun buildWidgetView(it: Item): View? {
         val info = awm.getAppWidgetInfo(it.widgetId) ?: return null
+        val t0 = SystemClock.uptimeMillis()
         val v = try {
             host.createView(this, it.widgetId, info)
         } catch (e: Exception) {
             Log.w("Launcher", "createView(${it.widgetId}) failed", e)
             return null
         }
-        // Tell the widget how much room it actually got. AppWidget options are in dp,
-        // not px: pass the container's px size divided by the display density.
+        updateWidgetOptions(it)
+        Log.i(
+            "Launcher",
+            "widget ${it.widgetId} created in ${SystemClock.uptimeMillis() - t0}ms"
+        )
+        return v
+    }
+
+    /** Tell the widget how much room it actually got. AppWidget options are in dp,
+     *  not px: pass the container's px size divided by the display density. */
+    private fun updateWidgetOptions(it: Item) {
         val density = layoutDensity.coerceAtLeast(0.1f)
         val gap = (cellW * 0.04f).toInt()
         val optW = ((it.cw * cellW - gap) / density).roundToInt()
@@ -289,7 +396,6 @@ class LauncherActivity : Activity() {
         } catch (e: Exception) {
             Log.w("Launcher", "updateAppWidgetOptions failed", e)
         }
-        return v
     }
 
     private fun buildAppView(item: Item): View {
@@ -314,16 +420,25 @@ class LauncherActivity : Activity() {
     }
 
     private fun loadIcon(view: ImageView, pkg: String) {
-        Thread({
+        if (iconCache.containsKey(pkg)) {
+            iconCache[pkg]?.let { view.setImageDrawable(it) }
+            return
+        }
+        val waiters = iconWaiters.getOrPut(pkg) { ArrayList() }
+        waiters.add(view)
+        if (waiters.size > 1) return // 同包名已有加载任务，等它一起回填
+        iconExecutor.execute {
             val d = try {
                 packageManager.getApplicationIcon(pkg)
             } catch (e: Exception) {
                 null
-            } ?: return@Thread
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) view.setImageDrawable(d)
             }
-        }, "launcher-icon").start()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                iconCache[pkg] = d
+                iconWaiters.remove(pkg)?.forEach { v -> if (d != null) v.setImageDrawable(d) }
+            }
+        }
     }
 
     private fun launchApp(pkg: String) {

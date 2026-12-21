@@ -36,7 +36,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="bottom|start"
             android:layout_marginLeft="16dp"
-            android:layout_marginBottom="96dp"
+            android:layout_marginBottom="120dp"
             android:textColor="@color/white"
             android:textSize="13sp"
             android:text="正在启动…" />
@@ -193,4 +193,99 @@
             android:contentDescription="Stop"
             android:src="@android:drawable/ic_menu_close_clear_cancel" />
     </LinearLayout>
+
+    <!-- 手机屏页面切换：触摸板 / 状态 / 媒体。
+         外屏（Flip5 文件夹形异形屏）由代码定位到左下角单独突出的那块小条里，
+         三枚图标横排居中；内屏/检测不到挖孔时退回左下角、底部按钮栏上方。 -->
+    <FrameLayout
+        android:id="@+id/modeRailHost"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/modeRail"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/mode_rail_bg"
+            android:orientation="horizontal"
+            android:padding="2dp">
+
+            <LinearLayout
+                android:id="@+id/modeTouchpad"
+                android:layout_width="46dp"
+                android:layout_height="44dp"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/modeTouchpadIcon"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_mode_touchpad" />
+
+                <TextView
+                    android:id="@+id/modeTouchpadLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:includeFontPadding="false"
+                    android:text="触摸板"
+                    android:textColor="#FFB9C2CE"
+                    android:textSize="8.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/modeStatus"
+                android:layout_width="46dp"
+                android:layout_height="44dp"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/modeStatusIcon"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_mode_status" />
+
+                <TextView
+                    android:id="@+id/modeStatusLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:includeFontPadding="false"
+                    android:text="状态"
+                    android:textColor="#FFB9C2CE"
+                    android:textSize="8.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/modeMedia"
+                android:layout_width="46dp"
+                android:layout_height="44dp"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/modeMediaIcon"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_mode_media" />
+
+                <TextView
+                    android:id="@+id/modeMediaLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:includeFontPadding="false"
+                    android:text="媒体"
+                    android:textColor="#FFB9C2CE"
+                    android:textSize="8.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
 </FrameLayout>

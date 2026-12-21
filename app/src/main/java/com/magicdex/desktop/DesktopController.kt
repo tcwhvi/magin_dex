@@ -54,6 +54,9 @@ class DesktopController(
         private const val KIND_ALL_APPS = 0
         private const val KIND_TASK = 1
         private const val KIND_CLOCK = 2
+        private const val KIND_BACK = 3
+        private const val KIND_HOME = 4
+        private const val KIND_RECENTS = 5
 
         /** Pointer travel before a press turns into a drag, in video px. */
         private const val SLOP = 14f
@@ -146,6 +149,14 @@ class DesktopController(
 
     private var drawerOpen = false
     private var pressedApp = -1
+
+    /** 任务栏「多任务」键呼出的最近任务面板。 */
+    private var recentsOpen = false
+    private var pressedRecent = -1
+    private var recentsPressOutside = false
+
+    /** 注入虚拟屏的返回键（由 ViewerActivity 接到会话 Controller）。 */
+    var onNavBack: (() -> Unit)? = null
 
     private var lastTitleTapAt = 0L
     private var lastTitleTapTask = -1
@@ -357,6 +368,7 @@ class DesktopController(
         if (fs == null || fsTaskbarVisible) {
             drawTaskbar(canvas, snap, cursor)
             if (drawerOpen) drawDrawer(canvas, snap, cursor)
+            if (recentsOpen) drawRecents(canvas, snap, cursor)
         }
 
         cursor?.let { drawCursor(canvas, it.first, it.second) }
@@ -622,8 +634,8 @@ class DesktopController(
     }
 
     /**
-     * Centred dock (Win11 style): ☰, running apps, then the clock; the pill hugs its
-     * content and the whole strip is centred on the screen.
+     * Centred dock (Win11 style): ☰, running apps, clock, then the Android three nav
+     * keys (返回 / 主页 / 多任务); the pill hugs its content and is centred on screen.
      */
     private fun taskbarItems(snap: DexSnapshot): List<BarItem> {
         val bar = taskbarRect()
@@ -634,10 +646,14 @@ class DesktopController(
         val afterBtn = 16 * u
         val appGap = 12 * u
         val clockW = 130 * u
+        val nav = bar.height() * 0.70f
+        val navGap = 6 * u
+        val beforeNav = 12 * u
+        val navTotal = beforeNav + nav * 3 + navGap * 2
         val apps = taskbarTasks(snap)
 
         // Width first, so the dock can be centred; drop trailing apps when full.
-        var width = inset + btn + afterBtn + clockW + inset
+        var width = inset + btn + afterBtn + clockW + navTotal + inset
         val shown = ArrayList<DexTask>()
         val maxWidth = (vw - 2 * bar.left).coerceAtLeast(200f)
         for (task in apps) {
@@ -668,6 +684,14 @@ class DesktopController(
         items.add(
             BarItem(KIND_CLOCK, RectF(x, bar.top, x + clockW, bar.bottom), null)
         )
+        x += clockW + beforeNav
+        val cy = bar.centerY()
+        for (kind in intArrayOf(KIND_BACK, KIND_HOME, KIND_RECENTS)) {
+            items.add(
+                BarItem(kind, RectF(x, cy - nav / 2, x + nav, cy + nav / 2), null)
+            )
+            x += nav + navGap
+        }
         return items
     }
 
@@ -765,8 +789,123 @@ class DesktopController(
                         item.rect.centerY() + 13 * u, text
                     )
                 }
+                KIND_BACK, KIND_HOME, KIND_RECENTS -> {
+                    if (hovered || pressedItem == index) {
+                        fill.color = 0x26FFFFFF
+                        canvas.drawRoundRect(item.rect, 8 * u, 8 * u, fill)
+                    }
+                    glyph.color = if (hovered) 0xFFFFFFFF.toInt() else 0xFFCBD1DC.toInt()
+                    glyph.strokeWidth = 1.8f * u
+                    glyph.strokeJoin = Paint.Join.ROUND
+                    val r = item.rect
+                    val cx = r.centerX()
+                    val cy = r.centerY()
+                    val h = r.height()
+                    when (item.kind) {
+                        KIND_BACK -> {
+                            val half = h * 0.21f
+                            val wdt = h * 0.34f
+                            arrow.reset()
+                            arrow.moveTo(cx + wdt / 2, cy - half)
+                            arrow.lineTo(cx - wdt / 2, cy)
+                            arrow.lineTo(cx + wdt / 2, cy + half)
+                            arrow.close()
+                            canvas.drawPath(arrow, glyph)
+                        }
+                        KIND_HOME -> canvas.drawCircle(cx, cy, h * 0.20f, glyph)
+                        KIND_RECENTS -> {
+                            val s = h * 0.34f
+                            canvas.drawRoundRect(
+                                RectF(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2),
+                                h * 0.07f, h * 0.07f, glyph
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // -- Recents (多任务) ------------------------------------------------------------
+
+    /** 最近任务：所有 App 任务（含被最小化藏起来的），保持快照的 z 序。 */
+    private fun recentTasks(snap: DexSnapshot): List<DexTask> =
+        snap.tasks.filter {
+            !it.home && it.packageName != context.packageName && !isClosing(it.taskId)
+        }.take(8)
+
+    private fun recentsPanel(snap: DexSnapshot): RectF? {
+        val tasks = recentTasks(snap)
+        if (tasks.isEmpty()) return null
+        val bar = taskbarRect()
+        val u = unit()
+        val rowH = 54 * u
+        val w = 340 * u
+        val panelH = tasks.size * rowH + 16 * u
+        val bottom = bar.top - 10 * u
+        val left = (bar.right - w).coerceAtLeast(bar.left)
+        return RectF(left, bottom - panelH, left + w, bottom)
+    }
+
+    private fun recentRowRect(snap: DexSnapshot, index: Int): RectF? {
+        val panel = recentsPanel(snap) ?: return null
+        val u = unit()
+        val rowH = 54 * u
+        val top = panel.top + 8 * u + index * rowH
+        return RectF(panel.left + 8 * u, top, panel.right - 8 * u, top + rowH)
+    }
+
+    private fun drawRecents(canvas: Canvas, snap: DexSnapshot, cursor: Pair<Float, Float>?) {
+        val tasks = recentTasks(snap)
+        val panel = recentsPanel(snap) ?: return
+        val u = unit()
+        fill.color = 0xFF141821.toInt()
+        canvas.drawRoundRect(panel, 16 * u, 16 * u, fill)
+        stroke.color = 0x33FFFFFF
+        stroke.strokeWidth = 1f * u
+        canvas.drawRoundRect(panel, 16 * u, 16 * u, stroke)
+
+        val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId ?: -1
+        for ((i, task) in tasks.withIndex()) {
+            val row = recentRowRect(snap, i) ?: continue
+            val hovered = cursor != null && row.contains(cursor.first, cursor.second)
+            if (hovered || pressedRecent == i) {
+                fill.color = 0x26FFFFFF
+                canvas.drawRoundRect(row, 10 * u, 10 * u, fill)
+            }
+            val iconSize = 34 * u
+            val iconRect = RectF(
+                row.left + 10 * u, row.centerY() - iconSize / 2,
+                row.left + 10 * u + iconSize, row.centerY() + iconSize / 2
+            )
+            val icon = iconFor(task.packageName)
+            if (icon != null) {
+                canvas.drawBitmap(icon, null, iconRect, iconPaint)
+            } else {
+                fill.color = 0xFF4C8DFF.toInt()
+                canvas.drawRoundRect(iconRect, 8 * u, 8 * u, fill)
+            }
+            text.textSize = 14 * u
+            text.color = 0xFFE8EAED.toInt()
+            val label = TextUtils.ellipsize(
+                labelFor(task.packageName), text, (row.width() - 86 * u).coerceAtLeast(10f),
+                TextUtils.TruncateAt.END
+            ).toString()
+            canvas.drawText(label, 0, label.length, row.left + 54 * u, row.centerY() + 5 * u, text)
+            if (task.taskId == focusedId) {
+                fill.color = 0xFF7FB0FF.toInt()
+                canvas.drawCircle(row.right - 16 * u, row.centerY(), 4 * u, fill)
+            }
+        }
+    }
+
+    private fun hitRecents(vx: Float, vy: Float, snap: DexSnapshot): Int {
+        val tasks = recentTasks(snap)
+        for (i in tasks.indices) {
+            val r = recentRowRect(snap, i) ?: continue
+            if (r.contains(vx, vy)) return i
+        }
+        return -1
     }
 
     // -- App drawer ----------------------------------------------------------------
@@ -914,10 +1053,12 @@ class DesktopController(
         pressOnFullscreen = false
         clickCancelled = false
         drawerPressOutside = false
+        recentsPressOutside = false
         edgeMask = 0
         // A new press owns the gesture: drop any stale selection from a lost release.
         pressedItem = -1
         pressedApp = -1
+        pressedRecent = -1
         pressBtn = BTN_NONE
         pressBtnZone = null
 
@@ -926,6 +1067,11 @@ class DesktopController(
             // reach it. Only a clean tap outside closes (see release()).
             pressedApp = hitDrawer(vx, vy)
             drawerPressOutside = pressedApp < 0
+            return PressResult.CONSUMED
+        }
+        if (recentsOpen) {
+            pressedRecent = hitRecents(vx, vy, snap)
+            recentsPressOutside = pressedRecent < 0
             return PressResult.CONSUMED
         }
 
@@ -1162,6 +1308,7 @@ class DesktopController(
         pressBtnZone = null
         pressedItem = -1
         pressedApp = -1
+        pressedRecent = -1
         edgeMask = 0
         draftRect = null
         snapPreview = null
@@ -1171,6 +1318,7 @@ class DesktopController(
         pressOnFullscreen = false
         clickCancelled = false
         drawerPressOutside = false
+        recentsPressOutside = false
         moved = false
     }
 
@@ -1317,6 +1465,17 @@ class DesktopController(
                 } else if (drawerOpen && drawerPressOutside && !clickCancelled && !moved) {
                     // A clean tap outside the drawer closes it; a swipe does not.
                     drawerOpen = false
+                }
+                if (!clickCancelled && pressedRecent >= 0) {
+                    val t = recentTasks(snap).getOrNull(pressedRecent)
+                    if (t != null) {
+                        // 点当前正在前台的任务只关面板，不要把它最小化。
+                        val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId
+                        if (t.taskId != focusedId) activateTask(t, snap)
+                    }
+                    recentsOpen = false
+                } else if (recentsOpen && recentsPressOutside && !clickCancelled && !moved) {
+                    recentsOpen = false
                 }
             }
         }
@@ -1545,45 +1704,62 @@ class DesktopController(
         val items = taskbarItems(snap)
         val item = items.getOrNull(index) ?: return
         when (item.kind) {
-            KIND_ALL_APPS -> drawerOpen = !drawerOpen
+            KIND_ALL_APPS -> {
+                drawerOpen = !drawerOpen
+                if (drawerOpen) recentsOpen = false
+            }
             KIND_TASK -> {
                 val task = item.task ?: return
-                val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId
-                Log.i(TAG, "taskbar tap: task=${task.taskId} focused=$focusedId")
-                if (task.taskId == focusedId) {
-                    // Clicking the focused app's icon hides it — only that window.
-                    minimizeTask(task.taskId)
-                } else if (!task.freeform || isFullscreenOf(task, snap, SystemClock.uptimeMillis())) {
-                    // A true-fullscreen task lives below the always-on-top freeform
-                    // layer and can never rise again. If the app already has a window,
-                    // raise that one; otherwise bring the fullscreen app back as a
-                    // window — exactly once (a fresh window task then becomes the
-                    // app's taskbar icon).
-                    val now = SystemClock.uptimeMillis()
-                    val window = appWindows(snap).firstOrNull {
-                        it.packageName == task.packageName && it.taskId != task.taskId &&
-                            it.freeform && !isFullscreenOf(it, snap, now)
-                    }
-                    val blocked = snap.tasks.any { it.visible && it.freeform && it.taskId != task.taskId }
-                    if (window != null) {
-                        showTask(window.taskId)
-                    } else if (!blocked) {
-                        // Nothing freeform (always-on-top) is in the way — e.g. the app
-                        // was minimised from fullscreen and the desktop is a fullscreen
-                        // task too: a plain toFront restores it in place, fullscreen and
-                        // without reloading.
-                        showTask(task.taskId)
-                    } else {
-                        Log.i(TAG, "taskbar tap: fullscreen task ${task.taskId} -> window")
-                        hiddenTasks.remove(task.taskId)
-                        val target = restoreBounds.remove(task.taskId) ?: defaultRect(snap.width, snap.height)
-                        exitFullscreen(task, target)
-                    }
-                } else {
-                    showTask(task.taskId)
-                }
+                activateTask(task, snap)
             }
             KIND_CLOCK -> if (fullscreenTop(snap) == null) shell.showHome()
+            KIND_BACK -> onNavBack?.invoke()
+            KIND_HOME -> {
+                if (fullscreenTop(snap) != null) exitAllFullscreen(snap)
+                shell.showHome()
+            }
+            KIND_RECENTS -> {
+                recentsOpen = !recentsOpen
+                if (recentsOpen) drawerOpen = false
+            }
+        }
+    }
+
+    /** 把任务提到前台；全屏任务按现有规则尽量还原成窗口（任务栏与最近任务共用）。 */
+    private fun activateTask(task: DexTask, snap: DexSnapshot) {
+        val focusedId = snap.tasks.firstOrNull { it.visible && !it.home }?.taskId
+        Log.i(TAG, "taskbar tap: task=${task.taskId} focused=$focusedId")
+        if (task.taskId == focusedId) {
+            // Clicking the focused app's icon hides it — only that window.
+            minimizeTask(task.taskId)
+        } else if (!task.freeform || isFullscreenOf(task, snap, SystemClock.uptimeMillis())) {
+            // A true-fullscreen task lives below the always-on-top freeform
+            // layer and can never rise again. If the app already has a window,
+            // raise that one; otherwise bring the fullscreen app back as a
+            // window — exactly once (a fresh window task then becomes the
+            // app's taskbar icon).
+            val now = SystemClock.uptimeMillis()
+            val window = appWindows(snap).firstOrNull {
+                it.packageName == task.packageName && it.taskId != task.taskId &&
+                    it.freeform && !isFullscreenOf(it, snap, now)
+            }
+            val blocked = snap.tasks.any { it.visible && it.freeform && it.taskId != task.taskId }
+            if (window != null) {
+                showTask(window.taskId)
+            } else if (!blocked) {
+                // Nothing freeform (always-on-top) is in the way — e.g. the app
+                // was minimised from fullscreen and the desktop is a fullscreen
+                // task too: a plain toFront restores it in place, fullscreen and
+                // without reloading.
+                showTask(task.taskId)
+            } else {
+                Log.i(TAG, "taskbar tap: fullscreen task ${task.taskId} -> window")
+                hiddenTasks.remove(task.taskId)
+                val target = restoreBounds.remove(task.taskId) ?: defaultRect(snap.width, snap.height)
+                exitFullscreen(task, target)
+            }
+        } else {
+            showTask(task.taskId)
         }
     }
 
