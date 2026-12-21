@@ -79,6 +79,21 @@
     焦点、可能连带影响输入分发；改为 `root` 内部的 scrim + 卡片浮层，不改变焦点。
     （捕获已删除，此条保留为交互约束：速度选择不得弹独立窗口。）
 
+## 2026-12-21 追加（raw evdev 鼠标补回桌面壳交互）
+
+19. **raw 鼠标左键必须先经桌面壳仲裁（2026-12-21，bug 修复）**：当前外置鼠标走
+    shell 侧 `MouseReader`（EVIOCGRAB）→ `Controller.rawMouseReport` 的 raw 路径。
+    该路径此前收到左键按下/松开直接 `buttonRelative()` 注入虚拟屏，绕过了
+    `DesktopController`，导致自绘标题栏的 ✕ / — / □ / ⛶、拖窗、窗口外沿缩放、
+    任务栏/抽屉点击全部无效（点击穿透到虚拟屏里的 App）。
+    口径：
+    - 左键按下先调 `DesktopController.press(x, y, padMode = false)`；返回非 `NONE`
+      表示桌面壳消费，此次按下不向 App 注入 DOWN，移动走 `drag()`，松开走 `release()`；
+    - 桌面壳未消费的按下/移动/松开，以及右/中/侧键，照旧经 `buttonRelative()` 注入 App，
+      行为与修复前一致；
+    - raw 报告的处理（含桌面壳回调）统一在主线程执行，与触摸板/绝对坐标鼠标路径一致；
+    - 鼠标 reader 断流 / 会话停止时取消未完成的桌面壳手势并释放已注入的按键，避免卡住。
+
 ## 验收
 
 见 examples.yaml，逐条在实机（Flip5 + 眼镜 Presentation）验证。

@@ -81,3 +81,30 @@
   when2: 按住左键拖动窗口标题栏或文件
   then2: 远程窗口/文件被拖拽，而不是页面滚动
 
+- id: raw-mouse-titlebar-buttons
+  given: 外置鼠标已连接（raw evdev 路径生效），MagicDex 会话运行中、有可见 App 窗口
+  when: 左键单击窗口标题栏的 ✕ / — / □ / ⛶
+  then:
+    - ✕ 关闭该应用；— 最小化；□ 最大化/还原；⛶ 进入/退出全屏
+    - 点击只生效一次，不穿透到 App 内容
+
+- id: raw-mouse-chrome-drag
+  given: 外置鼠标已连接（raw evdev 路径生效），光标在窗口标题栏
+  when: 左键按下并拖动
+  then:
+    - 窗口跟随指针移动（am task resize），不向 App 注入按下事件
+    - 窗口外沿按下拖动可缩放，松手生效
+    - 标题栏双击切换最大化/还原
+
+- id: raw-mouse-taskbar
+  given: 外置鼠标已连接（raw evdev 路径生效）
+  when: 左键点击任务栏图标 / 应用抽屉图标
+  then:
+    - 任务栏图标置顶/最小化/恢复对应窗口；抽屉图标启动对应应用
+
+- id: raw-mouse-app-content-unchanged
+  given: 外置鼠标已连接（raw evdev 路径生效），光标在 App 内容区域
+  when: 左键单击 / 按住拖动 / 右键 / 滚轮
+  then:
+    - App 正常收到点击、拖选、右键与滚动，行为与修复前一致
+

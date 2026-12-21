@@ -1,6 +1,8 @@
 package com.magicdex.scrcpy
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.magicdex.Adb
@@ -40,6 +42,9 @@ class ScrcpySession(
         private const val HELPER_ASSET = "magicdex-helper.jar"
         private const val HELPER_REMOTE_PATH = "/data/local/tmp/magicdex-helper.jar"
 
+        private const val MOUSE_ASSET = "magicdex-mouse.jar"
+        private const val MOUSE_REMOTE_PATH = "/data/local/tmp/magicdex-mouse.jar"
+
         /** The one live session, owned by DexService. */
         @Volatile
         var current: ScrcpySession? = null
@@ -54,8 +59,21 @@ class ScrcpySession(
 
     private val stopped = AtomicBoolean(false)
 
+    /** Raw 鼠标报告统一在主线程应用：桌面壳状态与浮层重绘都要求主线程。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var manager: AbsAdbConnectionManager? = null
     private var shellStream: AdbStream? = null
+    private var mouseStream: AdbStream? = null
+
+    /** True while the raw evdev mouse reader is alive and driving the pointer. */
+    @Volatile
+    var rawMouseActive = false
+        private set
+
+    /** 实体键盘有按键按下（MouseReader 只读旁听 evdev 上报），在主线程回调。 */
+    @Volatile
+    var keyActivityListener: (() -> Unit)? = null
 
     var controller: Controller? = null
         private set
@@ -114,6 +132,8 @@ class ScrcpySession(
         // compressed asset, and pushFile needs the exact byte count for `head -c`.
         val helperBytes = context.assets.open(HELPER_ASSET).use { it.readBytes() }
         Adb.pushFile(manager, helperBytes.inputStream(), helperBytes.size.toLong(), HELPER_REMOTE_PATH)
+        val mouseBytes = context.assets.open(MOUSE_ASSET).use { it.readBytes() }
+        Adb.pushFile(manager, mouseBytes.inputStream(), mouseBytes.size.toLong(), MOUSE_REMOTE_PATH)
 
         // "启用自由窗口" (a standard developer option). Without it, apps on
         // the DeX display open full screen with no window controls. Takes effect for
@@ -144,6 +164,7 @@ class ScrcpySession(
         ctrl.start()
         if (SurfaceBridge.surface != null) ctrl.notifySurfaceChanged()
         Log.i(TAG, "Control stream up")
+        startMouseReader(manager)
 
         // The helper prints its display id within a second or two; without it the
         // session would hang in "waiting for display" forever.
@@ -171,6 +192,61 @@ class ScrcpySession(
         if (surface != null && SurfaceBridge.surface !== surface) return
         SurfaceBridge.surface = null
         controller?.notifySurfaceChanged()
+    }
+
+    /**
+     * Starts the shell-side raw evdev mouse reader. The helper grabs the external
+     * mouse node exclusively (EVIOCGRAB) and streams "R dx dy wheel hwheel buttons"
+     * lines; we turn them into unbounded relative cursor movement injected into the
+     * virtual display. Grabbing at the evdev level means Android never sees the mouse,
+     * so the focused display stays on the virtual display and the physical keyboard
+     * keeps its native path (no pointer capture / focus conflict).
+     */
+    private fun startMouseReader(m: AbsAdbConnectionManager) {
+        try {
+            val stream = m.openStream(
+                "shell:CLASSPATH=$MOUSE_REMOTE_PATH app_process / com.magicdex.MouseReader"
+            )
+            mouseStream = stream
+            rawMouseActive = true
+            Log.i(TAG, "Mouse reader stream up")
+            Thread({
+                try {
+                    stream.openInputStream().bufferedReader().use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.startsWith("R ")) {
+                                val p = line.split(' ')
+                                if (p.size >= 6) {
+                                    val dx = p[1].toIntOrNull() ?: 0
+                                    val dy = p[2].toIntOrNull() ?: 0
+                                    val wheel = p[3].toIntOrNull() ?: 0
+                                    val hwheel = p[4].toIntOrNull() ?: 0
+                                    val buttons = p[5].toIntOrNull() ?: 0
+                                    mainHandler.post {
+                                        controller?.rawMouseReport(
+                                            dx, dy, wheel, hwheel, buttons, videoWidth, videoHeight
+                                        )
+                                    }
+                                }
+                            } else if (line.startsWith("K")) {
+                                mainHandler.post { keyActivityListener?.invoke() }
+                            } else if (line.startsWith("D ")) {
+                                Log.i(TAG, "[mouse] $line")
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Mouse reader ended", e)
+                } finally {
+                    rawMouseActive = false
+                    mainHandler.post { controller?.cancelRawMouse(videoWidth, videoHeight) }
+                    try { stream.close() } catch (_: Exception) {}
+                }
+            }, "magicdex-mouse-reader").start()
+        } catch (e: Exception) {
+            Log.w(TAG, "Mouse reader failed to start", e)
+        }
     }
 
     /** Starts [packageName] on the DeX virtual display in fullscreen mode. */
@@ -219,37 +295,14 @@ class ScrcpySession(
     }
 
     /**
-     * Injects keys using the system `input` command — the same synthetic path a
-     * hardware keyboard takes, which remote-desktop apps forward correctly.
-     * NOTE: `input keycombination` requires KEYCODE *names* (numeric codes are
-     * silently rejected), and One UI 9 additionally throws "keycombination
-     * requires at least 2 keycodes" for single-key calls — so single keys go
-     * through `input keyevent` instead.
+     * Sends a key combination (Ctrl+C, ...) through the controller's FIFO control
+     * queue: modifiers are held DOWN around the other keys and released afterwards.
+     * No per-key shell round-trip, so order relative to mouse events is preserved.
      */
     fun sendKeyCombination(vararg keyCodes: Int) {
         if (keyCodes.isEmpty()) return
-        scope.launch {
-            try {
-                val m = manager ?: return@launch
-                val id = displayId
-                if (id < 0) return@launch
-                val names = keyCodes.joinToString(" ") { android.view.KeyEvent.keyCodeToString(it) }
-                val cmd = if (keyCodes.size >= 2) "keycombination" else "keyevent"
-                // Serialise the shell calls so fast typing keeps its order.
-                keyMutex.lock()
-                try {
-                    Adb.runShell(m, "input -d $id $cmd $names")
-                } finally {
-                    keyMutex.unlock()
-                }
-                Log.i(TAG, "$cmd $names on display $id")
-            } catch (e: Exception) {
-                Log.w(TAG, "sendKeyCombination failed", e)
-            }
-        }
+        controller?.sendKeyCombo(keyCodes)
     }
-
-    private val keyMutex = kotlinx.coroutines.sync.Mutex()
 
     /**
      * If stop() ran while a stream was being opened, its cleanup may have missed the
@@ -355,8 +408,15 @@ class ScrcpySession(
         if (!stopped.compareAndSet(false, true)) return
 
         scope.launch {
+            rawMouseActive = false
             controller?.stop()
             SurfaceBridge.surface = null
+
+            try {
+                mouseStream?.close()
+            } catch (e: Exception) {
+                // Best effort.
+            }
 
             try {
                 shellStream?.close()

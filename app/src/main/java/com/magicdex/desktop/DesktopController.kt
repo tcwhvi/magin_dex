@@ -83,6 +83,9 @@ class DesktopController(
         private const val DRAWER_COLS = 8
         private const val DRAWER_ROWS = 4
         private const val APPLY_INTERVAL_MS = 60L
+
+        /** 点 ✕ 后乐观隐藏的兜底时长：am stop-app 生效前先藏起来，失败时自动恢复显示。 */
+        private const val CLOSE_HIDE_MS = 4_000L
     }
 
     /** What a press did, so the viewer knows whether to run the long-press timer. */
@@ -239,7 +242,8 @@ class DesktopController(
     /** The front-most task the chrome manages (apps only, never our own home). */
     private fun appWindows(snap: DexSnapshot): List<DexTask> = snap.tasks.filter {
         it.visible && !it.minimized && !it.home && it.packageName != context.packageName &&
-            it.bounds.width() > 0 && it.bounds.height() > 0
+            it.bounds.width() > 0 && it.bounds.height() > 0 &&
+            it.taskId !in hiddenTasks && !isClosing(it.taskId)
     }
 
     /**
@@ -360,6 +364,7 @@ class DesktopController(
     }
 
     private fun drawWindows(canvas: Canvas, snap: DexSnapshot, now: Long, fs: DexTask?) {
+        pruneClosing(snap)
         val list = appWindows(snap)
         if (list.isEmpty()) return
 
@@ -604,7 +609,7 @@ class DesktopController(
         // One icon per app (Win11-style): keep the front-most task of each package
         // (tasks are top-first). A second window/task of the same app shares the icon.
         val apps = snap.tasks
-            .filter { !it.home && it.packageName != context.packageName }
+            .filter { !it.home && it.packageName != context.packageName && !isClosing(it.taskId) }
             .distinctBy { it.packageName }
         val present = apps.map { it.packageName }.toHashSet()
         taskbarOrder.keys.retainAll(present)
@@ -952,22 +957,21 @@ class DesktopController(
             if (isFullscreenOf(task, snap, now)) continue
             val b = boundsOf(task, now)
             val bar = titleBarRect(b)
+            // 缩放热区在窗口外框的外侧（不占窗口内内容）；窗口内部边缘归 App。
+            val mask = edgeHit(b, vx, vy)
+            if (mask != 0 && !coveredByAbove(snap, task, outerFrame(b))) {
+                activeTaskId = task.taskId
+                startRect = Rect(b)
+                edgeMask = mask
+                if (padMode) {
+                    padPending = true
+                } else {
+                    mode = MODE_RESIZE
+                }
+                return PressResult.ARM_RESIZE
+            }
             if (inTitleBar(b, bar, vx, vy) && !coveredByAbove(snap, task, bar)) {
                 return pressTitleBar(task, bar, snap, vx, vy, now, padMode, fullscreen = false)
-            }
-            if (b.contains(vx.toInt(), vy.toInt()) && !coveredByAbove(snap, task, RectF(b))) {
-                val mask = edgeHit(b, vx, vy)
-                if (mask != 0) {
-                    activeTaskId = task.taskId
-                    startRect = Rect(b)
-                    edgeMask = mask
-                    if (padMode) {
-                        padPending = true
-                    } else {
-                        mode = MODE_RESIZE
-                    }
-                    return PressResult.ARM_RESIZE
-                }
             }
         }
         return PressResult.NONE
@@ -1275,7 +1279,19 @@ class DesktopController(
                 ) {
                     val task = snap.tasks.firstOrNull { it.taskId == activeTaskId }
                     when (pressBtn) {
-                        BTN_CLOSE -> task?.let { shell.close(it.packageName) }
+                        BTN_CLOSE -> task?.let { closing ->
+                            // 乐观隐藏：不等下一次 dumpsys 轮询 / am stop-app 生效，
+                            // 被关闭包的所有窗口标题栏与任务栏图标立即消失。
+                            val now = SystemClock.uptimeMillis()
+                            for (t in snap.tasks) {
+                                if (t.packageName == closing.packageName) {
+                                    closingTasks[t.taskId] = now + CLOSE_HIDE_MS
+                                    optimistic.remove(t.taskId)
+                                    restoreBounds.remove(t.taskId)
+                                }
+                            }
+                            shell.close(closing.packageName)
+                        }
                         BTN_FULL -> toggleFullscreen(activeTaskId)
                         BTN_MAX -> {
                             // In a fullscreen bar "maximise" leaves fullscreen at
@@ -1313,12 +1329,15 @@ class DesktopController(
     fun resizeCursorMask(): Int = hoverResizeMask
 
     /** Highlights the button under the pointer; called from the viewer's pointer tick. */
-    fun updateHover(vx: Float, vy: Float) {
+    /** Returns true when the overlay needs a repaint (hover / reveal state changed). */
+    fun updateHover(vx: Float, vy: Float): Boolean {
         val snap = shell.snapshot
         val now = SystemClock.uptimeMillis()
         var found: Int? = null
         var taskId = -1
         var resizeMask = 0
+        val wasBar = fsBarVisible
+        val wasTaskbar = fsTaskbarVisible
 
         val fs = fullscreenTop(snap)
         if (fs != null) {
@@ -1337,7 +1356,13 @@ class DesktopController(
                 if (isFullscreenOf(task, snap, now)) continue
                 val b = boundsOf(task, now)
                 val bar = titleBarRect(b)
-                if (bar.contains(vx, vy)) {
+                // 缩放热区在窗口外框外侧：指针在窗口外面紧贴边缘时显示缩放光标。
+                val outerMask = edgeHit(b, vx, vy)
+                if (outerMask != 0 && !coveredByAbove(snap, task, outerFrame(b))) {
+                    resizeMask = outerMask
+                    break
+                }
+                if (inTitleBar(b, bar, vx, vy)) {
                     if (!coveredByAbove(snap, task, bar)) {
                         val btn = hitButton(bar, vx, vy)
                         if (btn != BTN_NONE) {
@@ -1347,18 +1372,19 @@ class DesktopController(
                     }
                     break
                 }
-                // Resize cursor on the window edges of the front window under the pointer.
-                if (b.contains(vx.toInt(), vy.toInt()) && !coveredByAbove(snap, task, RectF(b))) {
-                    resizeMask = edgeHit(b, vx, vy)
-                    break
-                }
             }
         }
+        var changed = fsBarVisible != wasBar || fsTaskbarVisible != wasTaskbar
         if (found != hoverButton || taskId != hoverTaskId) {
             hoverButton = found
             hoverTaskId = taskId
+            changed = true
         }
-        hoverResizeMask = resizeMask
+        if (resizeMask != hoverResizeMask) {
+            hoverResizeMask = resizeMask
+            changed = true
+        }
+        return changed
     }
 
     /**
@@ -1435,13 +1461,28 @@ class DesktopController(
         return Rect(l.roundToInt(), t.roundToInt(), r.roundToInt(), b.roundToInt())
     }
 
+    /** 整个窗口（标题栏顶边到窗口底边）的外框，供缩放命中/遮挡判断。 */
+    private fun outerFrame(b: Rect): RectF =
+        RectF(b.left.toFloat(), b.top - barHeight(), b.right.toFloat(), b.bottom.toFloat())
+
+    /**
+     * 缩放的边缘热区：贴在窗口**外框外侧**，宽度与以前一样是 edgeSlop()。
+     * 以前热区画在窗口内部 16u，窗口里靠边的按钮/内容会被缩放光标和点击占掉；
+     * 现在只有指针在窗口外紧贴边（上/左/右/下，含四角）时才是缩放。
+     */
     private fun edgeHit(b: Rect, vx: Float, vy: Float): Int {
         val e = edgeSlop()
+        val left = b.left.toFloat()
+        val right = b.right.toFloat()
+        val top = b.top - barHeight()
+        val bottom = b.bottom.toFloat()
         var mask = 0
-        if (vx - b.left <= e) mask = mask or 1
-        if (vy - b.top <= e) mask = mask or 2
-        if (b.right - vx <= e) mask = mask or 4
-        if (b.bottom - vy <= e) mask = mask or 8
+        val inX = vx >= left - e && vx <= right + e
+        val inY = vy >= top - e && vy <= bottom + e
+        if (inX && vy >= top - e && vy < top) mask = mask or 2
+        if (inY && vy > bottom && vy <= bottom + e) mask = mask or 8
+        if (vx >= left - e && vx < left && vy >= top - e && vy <= bottom + e) mask = mask or 1
+        if (vx > right && vx <= right + e && vy >= top - e && vy <= bottom + e) mask = mask or 4
         return mask
     }
 
@@ -1642,6 +1683,23 @@ class DesktopController(
 
     /** Tasks hidden behind the desktop by [minimizeTask] until they are restored. */
     private val hiddenTasks = HashSet<Int>()
+
+    /** 点了 ✕、正在等 `am stop-app` 生效的任务 → 乐观隐藏截止时间（uptimeMillis）。 */
+    private val closingTasks = HashMap<Int, Long>()
+
+    private fun isClosing(taskId: Int): Boolean {
+        val until = closingTasks[taskId] ?: return false
+        if (SystemClock.uptimeMillis() <= until) return true
+        closingTasks.remove(taskId)
+        return false
+    }
+
+    /** 任务从快照消失后清掉它的关闭记录；仍在快照里的保留到超时或消失。 */
+    private fun pruneClosing(snap: DexSnapshot) {
+        if (closingTasks.isEmpty()) return
+        val ids = snap.tasks.map { it.taskId }.toHashSet()
+        closingTasks.keys.retainAll(ids)
+    }
 
     /**
      * Minimises one window: the desktop goes to the front covering everything, then

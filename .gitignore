@@ -4,6 +4,8 @@
 .idea
 .DS_Store
 /build
+helper/build
+mousehelper/build
 /captures
 .externalNativeBuild
 .cxx

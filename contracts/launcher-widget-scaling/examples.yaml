@@ -1,0 +1,30 @@
+# launcher-widget-scaling 验收例子
+# 运行环境：Flip5 + MagicDex 虚拟屏会话（1080p 与 4K 两种 display_spec）
+
+- id: 4k-initial-metrics
+  given: display_spec=3840x2160/221，会话刚启动（LauncherActivity 初始窗口为 freeform 默认 1920×1080，随后被 DexShell 拉满）
+  when: LauncherActivity 完成布局
+  then:
+    - logcat Launcher: metrics 3840x2160 density=1.38125 cell=300x300
+    - dumpsys appwidget 中 3×3 小组件 options 约 643dp（不再是 450）
+    - 12×6 网格铺满 3840 宽
+
+- id: 1080p-metrics
+  given: display_spec=1920x1080/160
+  when: 添加 3×3 小组件
+  then:
+    - cell=150x150
+    - 容器约 444px、options 约 444dp
+
+- id: cross-resolution-spans
+  given: 1080p/160dpi 下已添加 3×3 小组件
+  when: 停止会话并切到 4K/221dpi 重新启动（反向同理）
+  then:
+    - 小组件保持 3×3 格、占屏宽比例约 23%，与切换前一致
+    - 不出现明显缩小成一小块或内容溢出裁切
+
+- id: hit-test-aligned
+  given: 4K 会话
+  when: 用鼠标拖动桌面图标/小组件
+  then:
+    - LauncherDrag 日志的 view 坐标落在 cell=300x300 网格上，指针命中与显示位置一致

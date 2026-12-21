@@ -1,0 +1,26 @@
+# desktop-chrome-ime 验收例子
+- id: minimize-chrome-immediate
+  given: 虚拟屏上有可见 app 窗口
+  when: 点击标题栏 — 最小化
+  then:
+    - 标题栏立即消失（不等下一次 dumpsys 轮询）
+    - 任务栏仍保留该 app 图标，点击可恢复窗口
+- id: close-chrome-immediate
+  given: 虚拟屏上有可见 app 窗口
+  when: 点击标题栏 ✕
+  then:
+    - 标题栏和任务栏图标立即消失
+    - am stop-app 生效后任务从快照移除
+- id: search-ime-auto-dim
+  given: 会话运行中手机屏已调暗（sbrt=0）
+  when: 打开添加小组件搜索框并按键
+  then:
+    - 手机屏点亮（候选词在手机屏可见）
+    - 持续按键时一直保持亮
+    - 停止按键 5 秒后自动变暗（即使搜索框/IME 仍打开）
+    - 变暗后再按键重新点亮
+- id: non-ime-keys-no-wake
+  given: 手机屏已调暗，虚拟屏前台是 GT Remote 等非输入框 App
+  when: 外置键盘按键
+  then:
+    - 手机屏保持暗（不因普通按键点亮）

@@ -59,10 +59,10 @@ class DexShell(
         private const val TAG = "DexShell"
 
         /** Poll interval while something is changing. */
-        private const val POLL_MS = 450L
+        private const val POLL_MS = 800L
 
         /** Poll interval once the task list has been stable for a few rounds. */
-        private const val POLL_IDLE_MS = 1200L
+        private const val POLL_IDLE_MS = 3000L
 
         /** Set while chasing a window-manager problem: logs every polled snapshot. */
         private const val VERBOSE = false
@@ -109,9 +109,17 @@ class DexShell(
             while (isActive) {
                 val next = readSnapshot()
                 if (next != null) {
-                    if (next == last) stable++ else stable = 0
-                    last = next
-                    publish(next)
+                    if (next == last) {
+                        stable++
+                    } else {
+                        stable = 0
+                        last = next
+                        // Only repaint the desktop overlays when something actually
+                        // changed (a full-screen redraw at 2K/4K costs real frames).
+                        publish(next)
+                    }
+                } else {
+                    stable = 0
                 }
                 // Each poll is a full `dumpsys activity` (~50 ms on the phone's CPU).
                 // Keep it responsive while windows change, back off when nothing does.

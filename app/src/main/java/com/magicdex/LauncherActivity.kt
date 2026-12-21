@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.text.TextUtils
@@ -27,6 +28,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * The DeX desktop: wallpaper, app shortcuts and real system widgets (AppWidgetHost),
@@ -43,6 +45,28 @@ import kotlin.math.min
  * unrelated to the phone's, so dp sizing made icons tiny at 1080p/4K.
  */
 class LauncherActivity : Activity() {
+
+    /**
+     * 桌面窗口是否允许获得输入焦点。
+     *
+     * - 桌面前台（没有 App 窗口在前）时必须可聚焦：否则虚拟屏上没有 focused window，
+     *   任何按键事件送进虚拟屏都会让 InputDispatcher 等焦点 10 秒后判应用 ANR
+     *   （"Application does not have a focused window"）。
+     * - 有 App 窗口在前时不可聚焦：这台 ROM 上触摸非焦点窗口会 setFocusedTask，
+     *   把桌面任务提到 App 窗口上面，桌面会把前台 App 盖住。
+     */
+    private var desktopFocusable = true
+
+    fun setDesktopFocusable(focusable: Boolean) {
+        if (desktopFocusable == focusable) return
+        desktopFocusable = focusable
+        if (focusable) {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            window.decorView.requestFocus()
+        } else {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        }
+    }
 
     private data class Entry(
         val label: String,
@@ -78,26 +102,56 @@ class LauncherActivity : Activity() {
     private var padBottom = 0
     private var cellW = 1
     private var cellH = 1
+    private var layoutW = 0
+    private var layoutH = 0
+    private var layoutDensity = 0f
 
-    private var pendingBind: Item? = null
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        // The desktop must never be "activated" by a tap: on this ROM a touch on a
-        // non-focused window calls setFocusedTask -> the launcher task jumps above the
-        // app windows (desktop covers the front app). A non-focusable window cannot
-        // receive keys, and the system then ignores the tap for task focusing.
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels
-        val h = metrics.heightPixels
+    /**
+     * 按桌面实际像素尺寸与密度重算网格几何。会话启动时 LauncherActivity 的窗口先是
+     * 系统 freeform 默认的 1920×1080（即使目标屏是 4K），随后才被 DexShell 拉满整屏，
+     * 所以不能只在 onCreate 里按当时的 displayMetrics 算一次。
+     * 返回 true 表示尺寸或密度发生了变化。
+     */
+    private fun updateMetrics(w: Int, h: Int, density: Float): Boolean {
+        if (w <= 0 || h <= 0) return false
+        if (w == layoutW && h == layoutH && density == layoutDensity) return false
+        layoutW = w
+        layoutH = h
+        layoutDensity = density
         padX = (w * 0.03f).toInt()
         padTop = (h * 0.05f).toInt()
         // Leave room for the taskbar the viewer paints at the bottom of the video.
         padBottom = (h * 0.115f).toInt()
         cellW = ((w - 2 * padX) / cols).coerceAtLeast(1)
         cellH = ((h - padTop - padBottom) / rows).coerceAtLeast(1)
+        Log.i("Launcher", "metrics ${w}x${h} density=$density cell=${cellW}x${cellH}")
+        return true
+    }
+
+    /** 桌面可视区域发生尺寸变化（自由窗口被外部拉大/还原）时兜底重算并重排。 */
+    private fun onDeskSize(w: Int, h: Int) {
+        if (!updateMetrics(w, h, resources.displayMetrics.density)) return
+        render()
+    }
+
+    /** AppWidget 的 minWidth/minHeight 与 OPTION_* 都是 dp：网格单元也换算成 dp。 */
+    private fun cellDpW(): Float = cellW / layoutDensity.coerceAtLeast(0.1f)
+    private fun cellDpH(): Float = cellH / layoutDensity.coerceAtLeast(0.1f)
+
+    private var pendingBind: Item? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Start focusable so the desktop-only display has a focused window (keyboard
+        // events are deliverable). ViewerActivity makes this window NOT_FOCUSABLE as
+        // soon as an app window comes in front (see setDesktopFocusable).
+        instance = this
+        desktopFocusable = true
+
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels
+        val h = metrics.heightPixels
+        updateMetrics(w, h, metrics.density)
 
         prefs = getSharedPreferences("magicdex_desktop", MODE_PRIVATE)
         awm = AppWidgetManager.getInstance(this)
@@ -137,8 +191,17 @@ class LauncherActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         host.stopListening()
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val metrics = resources.displayMetrics
+        if (updateMetrics(metrics.widthPixels, metrics.heightPixels, metrics.density)) {
+            render()
+        }
     }
 
     // -- Rendering ------------------------------------------------------------------
@@ -210,13 +273,17 @@ class LauncherActivity : Activity() {
             Log.w("Launcher", "createView(${it.widgetId}) failed", e)
             return null
         }
-        // Tell the widget how much room it actually got (cells -> px == dp here: the
-        // virtual display runs at ~160dpi).
+        // Tell the widget how much room it actually got. AppWidget options are in dp,
+        // not px: pass the container's px size divided by the display density.
+        val density = layoutDensity.coerceAtLeast(0.1f)
+        val gap = (cellW * 0.04f).toInt()
+        val optW = ((it.cw * cellW - gap) / density).roundToInt()
+        val optH = ((it.ch * cellH - gap) / density).roundToInt()
         val opt = Bundle()
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, it.cw * cellW)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, it.ch * cellH)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, it.cw * cellW)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, it.ch * cellH)
+        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, optW)
+        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, optH)
+        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, optW)
+        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, optH)
         try {
             awm.updateAppWidgetOptions(it.widgetId, opt)
         } catch (e: Exception) {
@@ -291,6 +358,12 @@ class LauncherActivity : Activity() {
     private var dragDownY = 0f
     private var dragDownTime = 0L
     private var dragMouse = false
+    private var dragLogAt = 0L
+
+    /** 拖拽诊断：logcat -s LauncherDrag，同时显示在桌面 HUD 的「拖拽」行。 */
+    private fun dragDebug(msg: String) {
+        Log.i("LauncherDrag", msg)
+    }
 
     /**
      * The desk container: intercepts a press-and-hold (or a mouse drag) on an item and
@@ -298,6 +371,15 @@ class LauncherActivity : Activity() {
      * passes straight through to the widget / shortcut.
      */
     private inner class DeskLayout(context: android.content.Context) : FrameLayout(context) {
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w != layoutW || h != layoutH) {
+                post {
+                    if (!isFinishing && !isDestroyed) onDeskSize(desk.width, desk.height)
+                }
+            }
+        }
+
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -312,6 +394,19 @@ class LauncherActivity : Activity() {
                         dragDownY = ev.y
                         dragDownTime = ev.eventTime
                         dragMouse = ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                        val it = dragItem
+                        dragDebug(
+                            "down x=${ev.x.toInt()} y=${ev.y.toInt()} " +
+                                "hit=#${items.indexOf(it)} cw=${it?.cw} ch=${it?.ch} " +
+                                "at(${it?.cx},${it?.cy}) view=${hit.left},${hit.top},${hit.right},${hit.bottom} " +
+                                "desk=${desk.width}x${desk.height} cell=${cellW}x${cellH} mouse=$dragMouse"
+                        )
+                    } else {
+                        dragDebug(
+                            "down x=${ev.x.toInt()} y=${ev.y.toInt()} hit=null " +
+                                "desk=${desk.width}x${desk.height} cell=${cellW}x${cellH} " +
+                                "mouse=${ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE)}"
+                        )
                     }
                     return super.dispatchTouchEvent(ev)
                 }
@@ -325,6 +420,12 @@ class LauncherActivity : Activity() {
                             val holdOk = dragMouse || ev.eventTime - dragDownTime > 350
                             if (holdOk && (Math.abs(dx) > 18f || Math.abs(dy) > 18f)) {
                                 dragging = true
+                                dragLogAt = 0L
+                                dragDebug(
+                                    "start x=${ev.x.toInt()} dx=${dx.toInt()} dy=${dy.toInt()} " +
+                                        "holdOk=$holdOk dt=${ev.eventTime - dragDownTime} " +
+                                        "item=${item.cw}x${item.ch} at(${item.cx},${item.cy})"
+                                )
                                 // Stop the child (widget button etc.) from treating this
                                 // as its own press.
                                 val cancel = MotionEvent.obtain(ev)
@@ -339,6 +440,21 @@ class LauncherActivity : Activity() {
                         if (dragging) {
                             v.translationX = dx
                             v.translationY = dy
+                            val now = ev.eventTime
+                            if (now - dragLogAt > 150) {
+                                dragLogAt = now
+                                val cx0 = v.left + dx + v.width / 2f
+                                val cy0 = v.top + dy + v.height / 2f
+                                val ptx = Math.round((cx0 - padX) / cellW - item.cw / 2f)
+                                    .coerceIn(0, maxOf(0, cols - item.cw))
+                                val pty = Math.round((cy0 - padTop) / cellH - item.ch / 2f)
+                                    .coerceIn(0, maxOf(0, rows - item.ch))
+                                dragDebug(
+                                    "move x=${ev.x.toInt()} dx=${dx.toInt()} " +
+                                        "center=${cx0.toInt()},${cy0.toInt()} tx=$ptx ty=$pty " +
+                                        "free=${fitsAt(item, ptx, pty)}"
+                                )
+                            }
                             return true
                         }
                     }
@@ -382,9 +498,16 @@ class LauncherActivity : Activity() {
         val gap = (cellW * 0.04f).toInt()
         val centerX = v.left + v.translationX + v.width / 2f
         val centerY = v.top + v.translationY + v.height / 2f
-        val tx = Math.round((centerX - padX) / cellW - item.cw / 2f).coerceIn(0, cols - item.cw)
-        val ty = Math.round((centerY - padTop) / cellH - item.ch / 2f).coerceIn(0, rows - item.ch)
+        val rawTx = Math.round((centerX - padX) / cellW - item.cw / 2f)
+        val rawTy = Math.round((centerY - padTop) / cellH - item.ch / 2f)
+        val tx = rawTx.coerceIn(0, maxOf(0, cols - item.cw))
+        val ty = rawTy.coerceIn(0, maxOf(0, rows - item.ch))
         val spot = nearestFree(item, tx, ty)
+        dragDebug(
+            "up center=${centerX.toInt()},${centerY.toInt()} raw=$rawTx,$rawTy " +
+                "tx=$tx,$ty free=${fitsAt(item, tx, ty)} spot=${spot.first},${spot.second} " +
+                "item=${item.cw}x${item.ch} at(${item.cx},${item.cy})->(${spot.first},${spot.second})"
+        )
         item.cx = spot.first
         item.cy = spot.second
         v.translationX = 0f
@@ -504,8 +627,8 @@ class LauncherActivity : Activity() {
             }
             val w = if (info.minWidth > 0) info.minWidth else 250
             val h = if (info.minHeight > 0) info.minHeight else 120
-            val cw = ceil(w.toFloat() / cellW).toInt().coerceIn(1, cols)
-            val ch = ceil(h.toFloat() / cellH).toInt().coerceIn(1, rows)
+            val cw = ceil(w / cellDpW()).toInt().coerceIn(1, cols)
+            val ch = ceil(h / cellDpH()).toInt().coerceIn(1, rows)
             val icon = try {
                 info.loadIcon(this, resources.displayMetrics.densityDpi)
             } catch (e: Exception) {
@@ -653,8 +776,8 @@ class LauncherActivity : Activity() {
     private fun placeWidget(id: Int, info: AppWidgetProviderInfo) {
         val wantW = if (info.minWidth > 0) info.minWidth else 250
         val wantH = if (info.minHeight > 0) info.minHeight else 120
-        val cw = ceil(wantW.toFloat() / cellW).toInt().coerceIn(1, cols)
-        val ch = ceil(wantH.toFloat() / cellH).toInt().coerceIn(1, rows)
+        val cw = ceil(wantW / cellDpW()).toInt().coerceIn(1, cols)
+        val ch = ceil(wantH / cellDpH()).toInt().coerceIn(1, rows)
         val spot = findFree(cw, ch) ?: (0 to 0)
         val item = Item(
             kind = "widget", widgetId = id,
@@ -779,5 +902,10 @@ class LauncherActivity : Activity() {
     companion object {
         private const val HOST_ID = 0x4D44
         private const val REQ_BIND = 41
+
+        /** 当前桌面 Activity 实例；ViewerActivity 根据前台是否有 App 窗口调整可聚焦性。 */
+        @Volatile
+        var instance: LauncherActivity? = null
+            private set
     }
 }

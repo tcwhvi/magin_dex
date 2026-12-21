@@ -109,6 +109,15 @@ class Controller(
     var sentCount = 0
         private set
 
+    /** 诊断用：累计发出的按下 / 抬起次数（看点击是否在连发、抬起是否丢）。 */
+    @Volatile
+    var downCount = 0
+        private set
+
+    @Volatile
+    var upCount = 0
+        private set
+
     @Volatile
     private var running = true
 
@@ -167,6 +176,65 @@ class Controller(
         queue.offer(buffer.array())
     }
 
+    /**
+     * Sends a key combination (Ctrl+C, Shift+?, ...) through the same FIFO queue as
+     * physical keys: modifiers are held DOWN around the other keys and released
+     * afterwards. No shell round-trip, so fast typing keeps its exact order.
+     */
+    fun sendKeyCombo(codes: IntArray) {
+        if (codes.isEmpty()) return
+        val mods = ArrayList<Int>(2)
+        val keys = ArrayList<Int>(2)
+        var meta = 0
+        for (c in codes) {
+            val bit = modifierMeta(c)
+            if (bit != 0) {
+                mods.add(c)
+                meta = meta or bit
+            } else {
+                keys.add(c)
+            }
+        }
+        if (keys.isEmpty()) {
+            var m = 0
+            for (c in mods) {
+                m = m or modifierMeta(c)
+                sendKey(KeyEvent.ACTION_DOWN, c, 0, m)
+            }
+            for (i in mods.indices.reversed()) {
+                m = m and modifierMeta(mods[i]).inv()
+                sendKey(KeyEvent.ACTION_UP, mods[i], 0, m)
+            }
+            return
+        }
+        var downMeta = 0
+        for (c in mods) {
+            downMeta = downMeta or modifierMeta(c)
+            sendKey(KeyEvent.ACTION_DOWN, c, 0, downMeta)
+        }
+        for (k in keys) {
+            sendKey(KeyEvent.ACTION_DOWN, k, 0, meta)
+            sendKey(KeyEvent.ACTION_UP, k, 0, meta)
+        }
+        var upMeta = meta
+        for (i in mods.indices.reversed()) {
+            upMeta = upMeta and modifierMeta(mods[i]).inv()
+            sendKey(KeyEvent.ACTION_UP, mods[i], 0, upMeta)
+        }
+    }
+
+    private fun modifierMeta(code: Int): Int = when (code) {
+        KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+        KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON
+        KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+        KeyEvent.KEYCODE_META_LEFT -> KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+        KeyEvent.KEYCODE_META_RIGHT -> KeyEvent.META_META_ON or KeyEvent.META_META_RIGHT_ON
+        else -> 0
+    }
+
     private fun sendKey(action: Int, keycode: Int, repeat: Int = 0, metaState: Int = 0) {
         val buffer = ByteBuffer.allocate(14)
         buffer.put(TYPE_INJECT_KEYCODE.toByte())
@@ -176,6 +244,7 @@ class Controller(
         buffer.putInt(metaState)
         queue.offer(buffer.array())
     }
+
 
     private fun sendMouse(
         action: Int,
@@ -200,6 +269,10 @@ class Controller(
         buffer.putInt(actionButton)
         buffer.putInt(buttons)
         sentCount++
+        when (action) {
+            MotionEvent.ACTION_DOWN -> downCount++
+            MotionEvent.ACTION_UP -> upCount++
+        }
         queue.offer(buffer.array())
     }
 
@@ -255,6 +328,11 @@ class Controller(
     // phone screen re-bases the delta reference (mouseEnterReset).
 
     private var mousePressedButton = 0
+
+    /** 诊断用：当前还按着的鼠标键位（非 0 = 按下后 UP 还没发出，可能是卡住了）。 */
+    val pressedButton: Int
+        get() = mousePressedButton
+
     private var pendingPointerMove = false
     /** The pending move came from a physical mouse (see POINTER_ID_PHYSICAL_MOUSE). */
     private var pendingPhysicalMouse = false
@@ -585,6 +663,151 @@ class Controller(
         sendScroll(cursorX.toInt(), cursorY.toInt(), videoWidth, videoHeight, h, v)
     }
 
+    // -- Raw evdev mouse (EVIOCGRAB helper) --------------------------------------------
+    // The shell MouseReader grabs the physical mouse's evdev node and streams raw
+    // reports over ADB: unbounded relative deltas, buttons and wheel. Android's own
+    // pointer capture is not involved, so the focused display stays on the virtual
+    // display and the physical keyboard keeps its native path.
+
+    /**
+     * 桌面壳对物理鼠标主键的优先仲裁（与触摸板 / 绝对坐标鼠标路径一致）。
+     * press 返回 true 表示按下已被桌面壳消费（标题栏按钮、拖窗、窗口边缘缩放、
+     * 任务栏、应用抽屉），此时按键不再注入虚拟屏里的 App。
+     */
+    interface RawMouseDesktop {
+        fun press(x: Float, y: Float): Boolean
+        fun drag(x: Float, y: Float)
+        fun release(x: Float, y: Float, cancelled: Boolean)
+    }
+
+    /** 由 ViewerActivity 绑定到桌面壳；非窗口模式或页面销毁后为 null。 */
+    @Volatile
+    var rawMouseDesktop: RawMouseDesktop? = null
+
+    /** Buttons currently held, as reported by the raw mouse reader (bitmask). */
+    private var rawButtons = 0
+
+    /** 已注入给 App 的按键状态（不含被桌面壳消费的主键）。 */
+    private var rawAppButtons = 0
+
+    /** 本次主键按下被桌面壳消费：移动/松开都交给桌面壳，不注入 App。 */
+    private var rawDesktopGesture = false
+
+    /**
+     * One raw evdev report: dx/dy relative counts, wheel/hwheel notches, buttons
+     * bitmask (1 left, 2 right, 4 middle, 8 side, 16 extra).
+     */
+    fun rawMouseReport(
+        dx: Int, dy: Int, wheel: Int, hwheel: Int, buttons: Int,
+        videoWidth: Int, videoHeight: Int,
+    ) {
+        if (videoWidth <= 0 || videoHeight <= 0) return
+        ensureCursor(videoWidth, videoHeight)
+        if (dx != 0 || dy != 0) {
+            val scale = maxOf(videoWidth / 1920f, videoHeight / 1080f).coerceAtLeast(1f)
+            val gain = mouseSpeed * scale
+            cursorX = (cursorX + dx * gain).coerceIn(0f, (videoWidth - 1).toFloat())
+            cursorY = (cursorY + dy * gain).coerceIn(0f, (videoHeight - 1).toFloat())
+        }
+        val old = rawButtons
+        val pressed = buttons and old.inv()
+        val released = old and buttons.inv()
+        rawButtons = buttons
+        val x = cursorX.toInt()
+        val y = cursorY.toInt()
+
+        // 主键（bit 0）先交给桌面壳：标题栏按钮 / 拖窗 / 窗口边缘缩放 / 任务栏 / 抽屉。
+        if ((released and 1) != 0) {
+            if (rawDesktopGesture) {
+                rawDesktopGesture = false
+                rawMouseDesktop?.release(cursorX, cursorY, cancelled = false)
+            } else {
+                rawAppButtons = rawAppButtons and 1.inv()
+                buttonRelative(BUTTON_PRIMARY, false, rawAppButtons, videoWidth, videoHeight)
+            }
+        }
+        if ((pressed and 1) != 0) {
+            if (rawMouseDesktop?.press(cursorX, cursorY) == true) {
+                rawDesktopGesture = true
+            } else {
+                rawAppButtons = rawAppButtons or 1
+                buttonRelative(BUTTON_PRIMARY, true, rawAppButtons, videoWidth, videoHeight)
+            }
+        }
+        // 右 / 中 / 侧键不参与桌面壳，照旧直通 App。
+        for (bit in intArrayOf(2, 4, 8, 16)) {
+            if ((released and bit) != 0) {
+                rawAppButtons = rawAppButtons and bit.inv()
+                buttonRelative(buttonCode(bit), false, rawAppButtons, videoWidth, videoHeight)
+            }
+        }
+        for (bit in intArrayOf(2, 4, 8, 16)) {
+            if ((pressed and bit) != 0) {
+                rawAppButtons = rawAppButtons or bit
+                buttonRelative(buttonCode(bit), true, rawAppButtons, videoWidth, videoHeight)
+            }
+        }
+        if (pressed == 0 && released == 0 && (dx != 0 || dy != 0)) {
+            if (rawDesktopGesture) {
+                rawMouseDesktop?.drag(cursorX, cursorY)
+            } else if (rawAppButtons != 0) {
+                sendMouse(
+                    MotionEvent.ACTION_MOVE, x, y, videoWidth, videoHeight, 1f, 0, rawAppButtons,
+                    pointerId = POINTER_ID_PHYSICAL_MOUSE
+                )
+            } else {
+                sendMouse(
+                    MotionEvent.ACTION_HOVER_MOVE, x, y, videoWidth, videoHeight, 0f, 0, 0,
+                    pointerId = POINTER_ID_PHYSICAL_MOUSE
+                )
+            }
+        }
+        if (wheel != 0 || hwheel != 0) {
+            sendScroll(x, y, videoWidth, videoHeight, hwheel.toFloat(), wheel.toFloat())
+        }
+    }
+
+    /**
+     * Raw 鼠标流断开 / 会话停止时调用：取消未完成的桌面壳手势，并释放已经注入
+     * 给 App 的按键，避免留下按着不放的残留状态。
+     */
+    fun cancelRawMouse(videoWidth: Int, videoHeight: Int) {
+        rawButtons = 0
+        if (rawDesktopGesture) {
+            rawDesktopGesture = false
+            rawMouseDesktop?.release(cursorX, cursorY, cancelled = true)
+        }
+        val held = rawAppButtons
+        rawAppButtons = 0
+        if (held == 0 || videoWidth <= 0 || videoHeight <= 0 || cursorX < 0f) return
+        var mask = held
+        for (bit in intArrayOf(1, 2, 4, 8, 16)) {
+            if ((held and bit) != 0) {
+                mask = mask and bit.inv()
+                buttonRelative(buttonCode(bit), false, mask, videoWidth, videoHeight)
+            }
+        }
+    }
+
+    private fun buttonCode(bit: Int): Int = when (bit) {
+        1 -> BUTTON_PRIMARY
+        2 -> 2
+        4 -> 4
+        8 -> 8
+        16 -> 16
+        else -> BUTTON_PRIMARY
+    }
+
+    /**
+     * Sends a harmless key event into the virtual display so Android makes it the
+     * focused display again: the physical keyboard then goes to the virtual display's
+     * focused window natively instead of being routed to the phone's touchpad.
+     */
+    fun restoreInputFocus() {
+        sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_UNKNOWN, 0, 0)
+        sendKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_UNKNOWN, 0, 0)
+    }
+
     // -- Touchpad engine --------------------------------------------------------------
     // Laptop-style touchpad: finger movement moves the pointer relatively (not
     // absolute mapping), a tap clicks, a two-finger tap right-clicks and
@@ -755,7 +978,12 @@ class Controller(
         }
 
         // Touchpad sensitivity: slider 0.2..1.0 -> ~1.25x (default) .. 2.5x.
-        val sens = pointerSensitivity * 2.5f
+        // 再乘一个分辨率系数：1080p 为 1，1440p 约 1.33，4K 为 2。同一段手指位移
+        // 走过的「屏幕比例」在各分辨率下保持一致。以前只按视频像素乘，4K 下手指
+        // 划满整个触板指针也只走半屏，长按拖小组件时拖不到右侧（抬手拖拽就结束，
+        // 不能分几次划）。
+        val resScale = maxOf(videoWidth / 1920f, videoHeight / 1080f).coerceAtLeast(1f)
+        val sens = pointerSensitivity * 2.5f * resScale
 
         fun centroidX(): Float {
             var sum = 0f

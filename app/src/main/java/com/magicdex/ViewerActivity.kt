@@ -114,6 +114,37 @@ class ViewerActivity : AppCompatActivity() {
         presentationOverlay?.postInvalidate()
     }
 
+    /**
+     * 外置鼠标（raw evdev）主键的优先仲裁：先交给桌面壳（标题栏按钮、拖窗、
+     * 窗口外沿缩放、任务栏、应用抽屉），与触摸板 / 绝对坐标鼠标路径一致。
+     * 返回 true 表示按下已被桌面壳消费，此时不再向虚拟屏里的 App 注入按键。
+     */
+    private val rawMouseDesktop = object : com.magicdex.scrcpy.Controller.RawMouseDesktop {
+        override fun press(x: Float, y: Float): Boolean {
+            val consumed = desktop?.press(x, y, padMode = false)?.let {
+                it != DesktopController.PressResult.NONE
+            } == true
+            if (consumed) invalidateChrome()
+            return consumed
+        }
+
+        override fun drag(x: Float, y: Float) {
+            desktop?.drag(x, y)
+            invalidateChrome()
+        }
+
+        override fun release(x: Float, y: Float, cancelled: Boolean) {
+            desktop?.release(x, y, cancelled)
+            invalidateChrome()
+        }
+    }
+
+    /** 把 raw 鼠标主键 hook 绑到当前 controller（controller 可能晚于 Activity 就绪）。 */
+    private fun bindRawMouseDesktop() {
+        val ctrl = session?.controller ?: return
+        ctrl.rawMouseDesktop = if (desktop != null) rawMouseDesktop else null
+    }
+
     private val IDLE_DIM_MS = 5_000L
 
     /** Flip 5 cover display id, same value DexService watches for fold state. */
@@ -125,7 +156,7 @@ class ViewerActivity : AppCompatActivity() {
      * dark while only the pointer moves.
      */
     private val dimRunnable = Runnable {
-        if (!keyboardVisible && winKeyboardDialog == null) setDimmed(true)
+        if (!keyboardVisible && winKeyboardOverlay == null) setDimmed(true)
     }
 
     private fun armDimTimer() {
@@ -133,11 +164,30 @@ class ViewerActivity : AppCompatActivity() {
         root.postDelayed(dimRunnable, IDLE_DIM_MS)
     }
 
-    /** Keeps the shell's clock and anything not repainted by the input paths fresh. */
-    private val desktopTicker = object : Runnable {
-        override fun run() {
-            invalidateChrome()
-            root.postDelayed(this, 500)
+    /** After the finger/mouse rests, pull input focus back to the virtual display. */
+    private val mouseFocusRestore = Runnable { session?.controller?.restoreInputFocus() }
+
+    /** 系统输入法当前是否显示在手机屏（虚拟屏输入框拉起时，候选词显示在手机屏）。 */
+    private var systemImeShown = false
+
+    /** 当前这次亮屏是由输入法/键盘输入点亮的（打字续时用）；触摸点亮或调暗时清零。 */
+    private var litByIme = false
+
+    /**
+     * 实体键盘按键活动：
+     * - 手机屏正显示系统输入法（候选词在手机屏）时：暗则点亮、亮则续上 5 秒计时；
+     * - 输入法被按键自动收起后，只要屏幕还是这次输入点亮的，也继续续时（避免
+     *   连续打字途中被调暗）；屏幕已调暗后，无候选词的场景（如远程桌面里打字）
+     *   不点亮手机屏。
+     */
+    private val keyActivityListener: () -> Unit = {
+        if (keyboardVisible) {
+            // 自己的屏幕键盘自己管亮屏/熄灭。
+        } else if (systemImeShown) {
+            litByIme = true
+            if (screenDimmed) setDimmed(false) else armDimTimer()
+        } else if (litByIme && !screenDimmed) {
+            armDimTimer()
         }
     }
 
@@ -174,34 +224,11 @@ class ViewerActivity : AppCompatActivity() {
     /** Pointer gain for a physical mouse (independent of [mouseSens]). */
     private var mouseSpeed = 1.0f
 
-    // -- Temporary pointer diagnostics -----------------------------------------------
-    private var debugHud: TextView? = null
-    private var dbgGeneric = 0
-    private var dbgLastKey = 0
-
-    private val hudTicker = object : Runnable {
-        override fun run() {
-            val hud = debugHud
-            if (hud != null && hud.visibility == View.VISIBLE) {
-                val ctrl = session?.controller
-                hud.text = buildString {
-                    append("ev=").append(dbgGeneric)
-                    append(" cap=")
-                        .append(if (::touchpadArea.isInitialized &&
-                            touchpadArea.hasPointerCapture()) 1 else 0)
-                    append(" capEv=").append(dbgCaptured)
-                    append(" k=").append(dbgLastKey)
-                    append(" cur=").append(ctrl?.cursorX()?.toInt()).append(',')
-                        .append(ctrl?.cursorY()?.toInt())
-                    append(" sent=").append(ctrl?.sentCount ?: 0)
-                    append(" spd=").append(mouseSpeed)
-                }
-            }
-            root.postDelayed(this, 500)
-        }
-    }
     private var screenDimmed = false
-    private var winKeyboardDialog: Dialog? = null
+    /** 屏幕键盘面板：同一个窗口内的最上层 View（不再用 Dialog，见 showWinKeyboard）。 */
+    private var winKeyboardOverlay: View? = null
+    /** Releases modifiers still held down on the remote when the panel goes away. */
+    private var winKeyboardReleaseMods: (() -> Unit)? = null
     private lateinit var keyboardInput: RawInputEditText
     private var keyboardVisible = false
     private val stickyMods = mutableSetOf<Int>()
@@ -276,6 +303,22 @@ class ViewerActivity : AppCompatActivity() {
     private var tickCursorY = Int.MIN_VALUE
     private var tickIdle = 0
 
+    private var desktopFocusWanted: Boolean? = null
+
+    /**
+     * 桌面前台时让 LauncherActivity 窗口可聚焦（虚拟屏上必须有 focused window，
+     * 否则物理键盘/按键事件进不了虚拟屏）；有 App 窗口在前时切成不可聚焦，
+     * 避免这台 ROM 上「触摸非焦点窗口 → 桌面任务跳到 App 上面」的问题。
+     */
+    private fun syncDesktopWindowFocus() {
+        val launcher = LauncherActivity.instance ?: return
+        val want = desktop?.frontPackage() == null
+        if (desktopFocusWanted != want) {
+            desktopFocusWanted = want
+            launcher.setDesktopFocusable(want)
+        }
+    }
+
     /** Fixed-rate pointer flusher: mouse motion is emitted evenly, not per event. */
     private val pointerTicker = object : Runnable {
         override fun run() {
@@ -285,21 +328,27 @@ class ViewerActivity : AppCompatActivity() {
                 ctrl.flushPointer(s.videoWidth, s.videoHeight)
                 val cx = ctrl.cursorX()
                 val cy = ctrl.cursorY()
-                // Redraw hover/cursor only when something changed — or occasionally
-                // while the pointer rests (fullscreen reveal timeouts still need ticks).
-                // Doing updateHover + cursor views 125 times a second for a still
-                // pointer was a constant UI-thread burn while the mouse moved.
                 tickIdle++
                 if (cx != tickCursorX || cy != tickCursorY || tickIdle >= 16) {
                     tickCursorX = cx
                     tickCursorY = cy
                     tickIdle = 0
-                    desktop?.updateHover(cx.toFloat(), cy.toFloat())
+                    syncDesktopWindowFocus()
+                    if (desktop?.updateHover(cx.toFloat(), cy.toFloat()) == true) {
+                        invalidateChrome()
+                    }
                     showCursorAt(cx, cy)
                     showPhoneCursorAt(cx, cy)
                 }
             }
-            root.postDelayed(this, 8)
+            schedulePointerTick()
+        }
+    }
+
+    private fun schedulePointerTick() {
+        if (isFinishing || isDestroyed) return
+        android.view.Choreographer.getInstance().postFrameCallback {
+            if (!isFinishing && !isDestroyed) pointerTicker.run()
         }
     }
 
@@ -325,7 +374,9 @@ class ViewerActivity : AppCompatActivity() {
     /** Physical mouse hover / scroll: route into DeX instead of the phone screen. */
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            dbgGeneric++
+            // The raw evdev reader drives the pointer; swallow the system's own
+            // copies so they cannot double up (with EVIOCGRAB they never arrive).
+            if (session?.rawMouseActive == true) return true
             val nowMs = android.os.SystemClock.uptimeMillis()
             if ((event.actionMasked == MotionEvent.ACTION_HOVER_ENTER ||
                     event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) &&
@@ -362,6 +413,8 @@ class ViewerActivity : AppCompatActivity() {
                                 s.videoWidth, s.videoHeight
                             )
                             showCursorAt(ctrl.cursorX(), ctrl.cursorY())
+                            root.removeCallbacks(mouseFocusRestore)
+                            root.postDelayed(mouseFocusRestore, 120)
                             return true
                         }
                     }
@@ -376,13 +429,18 @@ class ViewerActivity : AppCompatActivity() {
     // requestPointerCapture() fail silently while the system pointer still disappears,
     // which looks exactly like "the mouse is dead".
 
-    private var dbgCaptured = 0
     private var captureAttempts = 0
 
     /**
      * Master switch for the pointer-capture (relative mouse) path.
+     *
+     * Off: Android pointer capture needs this window to hold window focus on the
+     * phone display, which steals the focused display from the virtual display and
+     * sends physical-keyboard events back through this activity (the old keyboard
+     * bugs). The external mouse is instead grabbed at the evdev level by the shell
+     * MouseReader helper, which never touches Android's input focus at all.
      */
-    private val CAPTURE_ENABLED = true
+    private val CAPTURE_ENABLED = false
 
     /** Button currently held in relative mode (guards double press/release). */
     private var capHeld = 0
@@ -471,6 +529,7 @@ class ViewerActivity : AppCompatActivity() {
                 }
                 Log.i("PadCapture", "reclaim check display=$myDisplay mineNull=$mineNull quick=$quick")
                 if (mineNull && !hasWindowFocus()) {
+                    Log.i("FocusDiag", "reclaim focus -> am start ViewerActivity")
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         s.shell("am start --display $myDisplay -n $packageName/.ViewerActivity", 5000L)
                     }
@@ -552,7 +611,6 @@ class ViewerActivity : AppCompatActivity() {
 
     /** Relative deltas from the captured pointer: no screen border, no letterbox gain. */
     private fun handleCapturedPointer(event: MotionEvent): Boolean {
-        dbgCaptured++
         val amNow = event.actionMasked
         val now = android.os.SystemClock.uptimeMillis()
         if ((amNow != MotionEvent.ACTION_MOVE && amNow != MotionEvent.ACTION_HOVER_MOVE) ||
@@ -662,7 +720,9 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun updateCursorViews() {
         val ctrl = session?.controller ?: return
-        desktop?.updateHover(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat())
+        if (desktop?.updateHover(ctrl.cursorX().toFloat(), ctrl.cursorY().toFloat()) == true) {
+            invalidateChrome()
+        }
         showCursorAt(ctrl.cursorX(), ctrl.cursorY())
         showPhoneCursorAt(ctrl.cursorX(), ctrl.cursorY())
     }
@@ -671,11 +731,15 @@ class ViewerActivity : AppCompatActivity() {
 
     /** Physical mouse buttons: full event forwarding (all buttons, drag, release). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE) && session?.rawMouseActive == true) {
+            return true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
             !ev.isFromSource(InputDevice.SOURCE_MOUSE)
         ) {
             // 按一下黑掉的屏幕必须马上亮：调黑只是把亮度置 0（省电），不是真息屏，
             // 触摸事件照常送达，所以能在这里第一时间恢复亮度。鼠标不参与点亮。
+            litByIme = false
             setDimmed(false)
             armDimTimer()
         }
@@ -685,11 +749,22 @@ class ViewerActivity : AppCompatActivity() {
         ) {
             // Long gestures must not dim mid-way: restart the idle window on release.
             armDimTimer()
+            // Put the focused display back on the virtual display so the physical
+            // keyboard takes its native path again.
+            session?.controller?.restoreInputFocus()
         }
         if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
             val down = ev.actionMasked == MotionEvent.ACTION_DOWN
             val ending = ev.actionMasked == MotionEvent.ACTION_UP ||
                 ev.actionMasked == MotionEvent.ACTION_CANCEL
+            if (down || ending) {
+                Log.i(
+                    "MouseDiag",
+                    "mouseTouch act=${ev.actionMasked} btnState=${ev.buttonState} " +
+                        "actionBtn=${ev.actionButton} desktopGesture=$desktopGesture " +
+                        "mouseCaptured=$mouseCaptured"
+                )
+            }
             // A physical mouse always drives the remote pointer — even a click that
             // lands on the phone's own bar (键盘 / Win / 桌面 / 触板 / 鼠标) must reach
             // the remote desktop. The bar is meant to be tapped with a finger.
@@ -742,10 +817,16 @@ class ViewerActivity : AppCompatActivity() {
                     showCursorAt(ctrl.cursorX(), ctrl.cursorY())
                     showPhoneCursorAt(ctrl.cursorX(), ctrl.cursorY())
                 }
-                if (ending) mouseCaptured = false
+                if (ending) {
+                    mouseCaptured = false
+                    session?.controller?.restoreInputFocus()
+                }
                 return true
             }
-            if (ending) mouseCaptured = false
+            if (ending) {
+                mouseCaptured = false
+                session?.controller?.restoreInputFocus()
+            }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -768,12 +849,15 @@ class ViewerActivity : AppCompatActivity() {
         val mask = desktop?.resizeCursorMask() ?: 0
         if (mask == 0) {
             // Hotspot at the arrow tip (top-left of the drawable).
-            cv.x = px - 2f * resources.displayMetrics.density
-            cv.y = py - 2f * resources.displayMetrics.density
+            // translationX/Y: moving the cursor every frame must not trigger
+            // requestLayout on the whole presentation hierarchy (that layout pass
+            // is what made a 2K/4K desktop feel sluggish).
+            cv.translationX = px - 2f * resources.displayMetrics.density
+            cv.translationY = py - 2f * resources.displayMetrics.density
         } else {
             // The resize glyph is centred on the pointer.
-            cv.x = px - cursorSizePx / 2f
-            cv.y = py - cursorSizePx / 2f
+            cv.translationX = px - cursorSizePx / 2f
+            cv.translationY = py - cursorSizePx / 2f
         }
         if (mask != cursorMaskShown) {
             cursorMaskShown = mask
@@ -811,8 +895,8 @@ class ViewerActivity : AppCompatActivity() {
         val sv = surfaceView
         if (sv.width == 0 || sv.height == 0) return
         val d = resources.displayMetrics.density
-        cv.x = sv.left + videoX.toFloat() * sv.width / s.videoWidth - 3f * d
-        cv.y = sv.top + videoY.toFloat() * sv.height / s.videoHeight - 2f * d
+        cv.translationX = sv.left + videoX.toFloat() * sv.width / s.videoWidth - 3f * d
+        cv.translationY = sv.top + videoY.toFloat() * sv.height / s.videoHeight - 2f * d
         if (cv.visibility != View.VISIBLE) cv.visibility = View.VISIBLE
     }
 
@@ -849,12 +933,6 @@ class ViewerActivity : AppCompatActivity() {
         }
         padSpeedButton = findViewById(R.id.padSpeedButton)
         padSpeedButton.setOnClickListener { showPadSpeedPicker() }
-        // Long-press toggles the pointer diagnostic readout (see hudTicker).
-        padSpeedButton.setOnLongClickListener {
-            debugHud?.visibility =
-                if (debugHud?.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            true
-        }
         mouseSpeedButton = findViewById(R.id.mouseSpeedButton)
         mouseSpeedButton.setOnClickListener { showMouseSpeedPicker() }
         keyboardButton = findViewById(R.id.keyboardButton)
@@ -879,11 +957,14 @@ class ViewerActivity : AppCompatActivity() {
             dexShell = shell
             desktop = shellController
             desktopOverlay?.controller = shellController
-            shell.addListener { invalidateChrome() }
-            root.postDelayed(desktopTicker, 120)
+            shell.addListener {
+                invalidateChrome()
+                if (::root.isInitialized) root.post { syncDesktopWindowFocus() }
+            }
         } else {
             desktopOverlay?.visibility = View.GONE
         }
+        bindRawMouseDesktop()
 
         // Orientation follows the system / gravity sensor: the pointer path is
         // relative (and the absolute fallback scales by the touchpad's own size),
@@ -895,28 +976,9 @@ class ViewerActivity : AppCompatActivity() {
         // Idle blackout: 5 s after the last finger touch the OLED is dimmed to save
         // power; any touch (see dispatchTouchEvent) lights it again and re-arms this.
         armDimTimer()
-        root.postDelayed(pointerTicker, 8)
+        activeSession.keyActivityListener = keyActivityListener
+        schedulePointerTick()
 
-        // Temporary diagnostic readout for the "mouse freezes" report: it shows
-        // whether samples arrive through the captured channel (capEv) or the
-        // fallback (gen), where the pointer sits, and how many frames were sent.
-        debugHud = TextView(this).apply {
-            setTextColor(0xCCFFFFFF.toInt())
-            textSize = 10f
-            setBackgroundColor(0x66000000.toInt())
-            setPadding(8, 4, 8, 4)
-            // Hidden by default: long-press the touchpad-speed button to show it.
-            visibility = View.GONE
-        }
-        root.addView(
-            debugHud,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.TOP or android.view.Gravity.START
-            )
-        )
-        root.postDelayed(hudTicker, 500)
         root.postDelayed(captureWatchdog, 500)
 
         keyboardInput = findViewById(R.id.keyboardInput)
@@ -967,11 +1029,16 @@ class ViewerActivity : AppCompatActivity() {
             // bottom. Keep the button bar clear of both.
             root.setPadding(0, 0, bars.right, maxOf(imeInsets.bottom, bars.bottom))
             val imeShown = insets.isVisible(WindowInsetsCompat.Type.ime())
-            // 键盘一露头就把屏幕点亮：省电黑屏下看不清自己在打什么。
-            if (imeShown) setDimmed(false)
+            systemImeShown = imeShown
+            // 输入法一露头就点亮（虚拟屏上搜索框拉起的系统输入法候选词显示在手机屏）；
+            // setDimmed(false) 会重置 5 秒空闲计时，停手后自动再暗回去。
+            if (imeShown) {
+                litByIme = true
+                setDimmed(false)
+            }
             if (!imeShown && keyboardVisible) {
                 root.postDelayed({
-                    if (keyboardVisible && winKeyboardDialog == null && !imeStillVisible()) {
+                    if (keyboardVisible && winKeyboardOverlay == null && !imeStillVisible()) {
                         keyboardPanel.visibility = View.GONE
                         keyboardVisible = false
                         keyboardInput.clearFocus()
@@ -991,6 +1058,13 @@ class ViewerActivity : AppCompatActivity() {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 surfaceReady = true
                 surfaceGivenToDecoder = false
+                // 缓冲尺寸 = 视频尺寸：虚拟屏按自己的分辨率合成，SurfaceView 图层再
+                // 由系统缩放到控件大小。不设的话缓冲取控件尺寸（4K 外接屏 = 3840×2160），
+                // 选 2K/1080p 规格时画面只画在缓冲区左上角一小块里，不铺满。
+                val s0 = session
+                if (s0 != null && s0.videoWidth > 0) {
+                    holder.setFixedSize(s0.videoWidth, s0.videoHeight)
+                }
                 offerSurface()
             }
 
@@ -1241,6 +1315,16 @@ class ViewerActivity : AppCompatActivity() {
                     }
                     is ScrcpySession.State.Running -> {
                         applyAspectRatio(state.videoWidth, state.videoHeight)
+                        // 缓冲尺寸钉成视频分辨率（选 2K/1080p 时画面才能铺满外接屏）
+                        if (state.videoWidth > 0) {
+                            if (surfaceReady) {
+                                surfaceView.holder.setFixedSize(state.videoWidth, state.videoHeight)
+                            }
+                            if (presentationSurfaceReady) {
+                                presentationSurfaceView?.holder
+                                    ?.setFixedSize(state.videoWidth, state.videoHeight)
+                            }
+                        }
                         offerSurface()
                         updateStatusVisibility()
                         if (!shellStarted && state.displayId >= 0) {
@@ -1248,6 +1332,7 @@ class ViewerActivity : AppCompatActivity() {
                             dexShell?.start(state.displayId)
                         }
                         session?.controller?.pointerSensitivity = mouseSens
+                        bindRawMouseDesktop()
                         // Open our launcher on the external screen once the virtual
                         // display is up, so the user picks apps there. While folded
                         // the system would put it on the cover display and hide the
@@ -1371,6 +1456,12 @@ class ViewerActivity : AppCompatActivity() {
         container.addView(cursor)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                // 缓冲 = 视频分辨率，图层铺满 SurfaceView：外接屏 4K 选 1440p/1080p 规格时
+                // 由系统把画面放大铺满，而不是画在 4K 缓冲的左上角一小块里。
+                val s0 = session
+                if (s0 != null && s0.videoWidth > 0) {
+                    holder.setFixedSize(s0.videoWidth, s0.videoHeight)
+                }
                 presentationSurfaceReady = true
                 presentationSurfaceGiven = false
                 offerSurface()
@@ -1604,25 +1695,49 @@ class ViewerActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    /** Physical keyboard: forward every key into DeX (Back keeps working as Back). */
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        dbgLastKey = keyCode
+    /**
+     * 0.0.4 原始键盘逻辑：keyCode + repeatCount + metaState 原样转发，不做字符改写、
+     * 不维护修饰键状态、不排序。只在派发层先接住真实硬件键盘，避免隐藏输入框/输入法
+     * 先把键吃掉（行为仍是 0.0.4 的 onKeyDown/onKeyUp）。
+     */
+    private fun isHardwareKeyEvent(event: KeyEvent): Boolean {
+        if (event.deviceId < 0) return false
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD)) return false
+        return event.keyCode != KeyEvent.KEYCODE_UNKNOWN
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isHardwareKeyEvent(event)) {
+            Log.i(
+                "KbdPath",
+                "hw action=${event.action} code=${event.keyCode} meta=0x${Integer.toHexString(event.metaState)} " +
+                    "rep=${event.repeatCount} dev=${event.deviceId} editFocus=${::keyboardInput.isInitialized && keyboardInput.hasFocus()}"
+            )
+            val handled = when (event.action) {
+                KeyEvent.ACTION_DOWN -> handleHardwareKeyDown(event.keyCode, event)
+                KeyEvent.ACTION_UP -> handleHardwareKeyUp(event.keyCode, event)
+                else -> false
+            }
+            if (handled) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleHardwareKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             session?.controller?.sendKeyPress(KeyEvent.KEYCODE_BACK)
             return true
         }
-        // Esc is the desktop-wide "leave fullscreen", like a browser's video player —
-        // but only as a bare Esc: with a modifier held it belongs to the remote
-        // (Alt+Esc switches windows there, and Android does not intercept it).
+        // Esc is the desktop-wide "leave fullscreen", like a browser's video player.
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.repeatCount == 0 &&
-            event.metaState == 0 && desktop?.exitFullscreenFromKeyboard() == true
+            desktop?.exitFullscreenFromKeyboard() == true
         ) {
             return true
         }
-        val ctrl = session?.controller ?: return super.onKeyDown(keyCode, event)
-        // Alt+Tab: give it to a remote-desktop app in front (the remote OS does its own
-        // window switching); otherwise cycle our own desktop windows — the system's
-        // Alt+Tab Task Switcher on the virtual display gets stuck there.
+        val ctrl = session?.controller ?: return false
+        // Alt+Tab: forward it to the remote-desktop apps (GT remote / GT remote TV /
+        // UU remote ...); otherwise cycle our own desktop windows — the system Task
+        // Switcher on the virtual display gets stuck there.
         if (keyCode == KeyEvent.KEYCODE_TAB && event.repeatCount == 0 &&
             (event.metaState and KeyEvent.META_ALT_ON) != 0 &&
             !isRemoteDesktopPkg(desktop?.frontPackage())
@@ -1630,52 +1745,42 @@ class ViewerActivity : AppCompatActivity() {
             desktop?.cycleWindows()
             return true
         }
-        // Only the press is forwarded: the remote OS repeats a held key by itself, and
-        // forwarding Android's repeat frames as well doubled the rate. A repeated
-        // DOWN also re-armed keys whose UP had been lost, which is what made the
-        // remote "stick" on one character.
-        if (event.repeatCount == 0) {
-            keysDown.add(keyCode)
-            ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode, 0, event.metaState)
-        }
+        ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode, event.repeatCount, event.metaState)
         return true
     }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        val wasDown = keysDown.remove(keyCode)
+    private fun handleHardwareKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) return true
-        val ctrl = session?.controller ?: return super.onKeyUp(keyCode, event)
-        // A key we intercepted on the way down (Alt+Tab cycling) must not leave an
-        // orphan UP on the remote.
-        if (!wasDown) return true
+        val ctrl = session?.controller ?: return false
         ctrl.sendKeyEvent(KeyEvent.ACTION_UP, keyCode, 0, event.metaState)
         return true
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (isHardwareKeyEvent(event)) handleHardwareKeyDown(keyCode, event)
+        else super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        if (isHardwareKeyEvent(event)) handleHardwareKeyUp(keyCode, event)
+        else super.onKeyUp(keyCode, event)
 
     /** Apps that are remote-desktop clients: Alt+Tab belongs to them, not to us. */
     private fun isRemoteDesktopPkg(pkg: String?): Boolean {
         if (pkg == null) return false
         val p = pkg.lowercase()
-        return p.startsWith("com.greenteng.gtwall") || p.contains("remote") ||
-            p.contains("rdp") || p.contains("vnc") || p.contains("parsec") ||
-            p.contains("teamviewer") || p.contains("sunlogin")
+        // GT远程 (com.greenteng.gtwall) / GT远程TV (same vendor) / UU远程
+        // (com.netease.uuremote) and other remote-desktop clients.
+        return p.contains("greenteng") || p.contains("gtwall") ||
+            p.contains("uuremote") || p.contains("uu.remote") ||
+            p.contains("remote") || p.contains("rdp") || p.contains("vnc") ||
+            p.contains("parsec") || p.contains("teamviewer") || p.contains("sunlogin")
     }
 
-    /** Keys the remote currently believes are held, so they can always be released. */
-    private val keysDown = mutableSetOf<Int>()
-
     /**
-     * Sends the missing UP for every key still held. Losing focus (dialog, IME,
-     * another window) swallows the release, and the remote then repeats that key
-     * forever — the "stuck key" symptom.
+     * Keys are forwarded as-is (0.0.4 的原生透传，不维护本地按键状态)；失焦时不补发
+     * 伪造事件，避免与远程自己的按键状态打架。
      */
     private fun releaseAllKeys() {
-        if (keysDown.isEmpty()) return
-        val ctrl = session?.controller
-        for (code in keysDown) {
-            ctrl?.sendKeyEvent(KeyEvent.ACTION_UP, code, 0, 0)
-        }
-        keysDown.clear()
     }
 
     private fun showPadSpeedPicker() {
@@ -1801,14 +1906,14 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun setDimmed(dim: Boolean) {
-        // 输入法正在显示时绝不熄屏（不管是哪个入口把键盘叫出来的）。
-        if (dim && imeStillVisible()) return
+        // 只有自己呼出的屏幕键盘才阻止调暗；虚拟屏其他输入框拉起、显示在手机屏上的
+        // 系统输入法候选不能把屏幕永远钉亮。
+        if (dim && keyboardVisible && imeStillVisible()) return
+        // 任何点亮都重新开始 5 秒空闲计时：到点后 dimRunnable 会把屏幕调暗。
+        if (!dim) armDimTimer()
         if (screenDimmed == dim) return
-        // When the phone is folded this activity lands on the cover display, where
-        // the touchpad must stay lit for the cover pad on top of it.
-        val onCover = (display?.displayId ?: Display.DEFAULT_DISPLAY) != Display.DEFAULT_DISPLAY
-        if (onCover) return
         screenDimmed = dim
+        if (dim) litByIme = false
         val attrs = window.attributes
         attrs.screenBrightness =
             if (dim) 0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -1945,9 +2050,10 @@ class ViewerActivity : AppCompatActivity() {
             keyboardInput.clearFocus()
             keyboardVisible = false
         }
+        // Remove any previous panel (releasing its remote modifiers) before a fresh
+        // state: leftovers from a previous open must not leak into this one.
+        dismissWinKeyboard()
         setDimmed(false)
-        // A fresh dialog: drop modifiers left over from a previous open,
-        // otherwise a later key press would silently carry Ctrl/Shift.
         stickyMods.clear()
         heldMods.clear()
         lockedMods.clear()
@@ -1969,8 +2075,6 @@ class ViewerActivity : AppCompatActivity() {
             val onClick: (() -> Unit)? = null,
         )
 
-        var dialogRef: Dialog? = null
-
         fun k(label: String, vararg codes: Int) = K(label, codes)
         fun s(label: String, vararg codes: Int) = K(label, codes, special = true)
         fun sw(label: String, weight: Float, vararg codes: Int) = K(label, codes, weight = weight, special = true)
@@ -1990,10 +2094,16 @@ class ViewerActivity : AppCompatActivity() {
         panel.orientation = LinearLayout.VERTICAL
         panel.setPadding(dp(5), dp(8), dp(5), dp(10))
         panel.setBackgroundResource(R.drawable.keyboard_bg)
+        // The panel is a floating layer over the touchpad: consume every touch
+        // inside its bounds (padding, row gaps, key margins). Without this a tap
+        // that lands between keys fell through to the touchpad and became a mouse
+        // click on the remote desktop while typing.
+        panel.isClickable = true
         frame.addView(
             panel,
             FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
             )
         )
 
@@ -2025,12 +2135,70 @@ class ViewerActivity : AppCompatActivity() {
             preview.visibility = View.VISIBLE
         }
 
+        // Modifiers currently held DOWN on the remote, and the meta-state bits to
+        // attach to key events for the active modifier set.
+        val remoteMods = LinkedHashSet<Int>()
+        fun modMeta(code: Int): Int = when (code) {
+            KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+            KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+            KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON
+            KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+            KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+            KeyEvent.KEYCODE_META_LEFT -> KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+            KeyEvent.KEYCODE_META_RIGHT -> KeyEvent.META_META_ON or KeyEvent.META_META_RIGHT_ON
+            else -> 0
+        }
+        fun activeModMeta(): Int {
+            var m = 0
+            for (c in activeMods()) m = m or modMeta(c)
+            return m
+        }
+
+        /** Brings the remote's modifier state in line with the local UI state. */
+        fun syncRemoteMods() {
+            val ctrl = session?.controller ?: return
+            val desired = activeMods()
+            for (c in remoteMods.toList()) {
+                if (!desired.contains(c)) {
+                    remoteMods.remove(c)
+                    ctrl.sendKeyEvent(KeyEvent.ACTION_UP, c, 0, activeModMeta())
+                }
+            }
+            for (c in desired) {
+                if (!remoteMods.contains(c)) {
+                    remoteMods.add(c)
+                    ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, c, 0, activeModMeta())
+                }
+            }
+        }
+
+        winKeyboardReleaseMods = {
+            val ctrl = session?.controller
+            for (c in remoteMods) ctrl?.sendKeyEvent(KeyEvent.ACTION_UP, c, 0, 0)
+            remoteMods.clear()
+        }
+
         fun sendKeyWithMods(codes: IntArray) {
-            val mods = activeMods()
-            for (m in mods) if (heldMods.contains(m)) heldUsedMods.add(m)
-            stickyMods.clear()
-            updateModHighlights()
-            session?.sendKeyCombination(*(mods + codes.toList()).toIntArray())
+            val ctrl = session?.controller ?: return
+            // Held / armed modifiers must really be DOWN on the remote first.
+            syncRemoteMods()
+            if (codes.any { modMeta(it) != 0 }) {
+                // A shortcut key carrying its own modifier (粘贴 = Ctrl+V).
+                session?.sendKeyCombination(*codes)
+            } else {
+                val meta = activeModMeta()
+                for (k in codes) {
+                    ctrl.sendKeyEvent(KeyEvent.ACTION_DOWN, k, 0, meta)
+                    ctrl.sendKeyEvent(KeyEvent.ACTION_UP, k, 0, meta)
+                }
+            }
+            // One-shot (sticky) modifiers are consumed by this key.
+            if (stickyMods.isNotEmpty()) {
+                stickyMods.clear()
+                updateModHighlights()
+                syncRemoteMods()
+            }
         }
 
         fun addRow(keys: List<K>, heightDp: Int, textSize: Float, topGapDp: Int) {
@@ -2050,8 +2218,11 @@ class ViewerActivity : AppCompatActivity() {
                     if (key.special) R.drawable.key_bg_special else R.drawable.key_bg
                 )
                 if (key.mod) {
-                    // Hold to apply while the finger is down (multi-touch: hold Shift,
-                    // tap arrows with another finger); tap = one-shot; double-tap = lock.
+                    // Hold while the finger is down (multi-touch: hold Ctrl, tap C
+                    // with another finger): the modifier goes DOWN on the remote at
+                    // once and UP on release — a real held modifier, never a one-frame
+                    // "Ctrl click". Quick tap = one-shot (stays down until the next
+                    // key); double-tap = lock until tapped again.
                     modButtons[key.codes[0]] = b
                     val code = key.codes[0]
                     var downAt = 0L
@@ -2059,37 +2230,36 @@ class ViewerActivity : AppCompatActivity() {
                         when (ev.actionMasked) {
                             MotionEvent.ACTION_DOWN -> {
                                 downAt = ev.eventTime
-                                heldUsedMods.remove(code)
                                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 showPreview(v, key.label)
                                 if (lockedMods.contains(code)) {
+                                    // Tapping a locked modifier unlocks it.
                                     lockedMods.remove(code)
                                     stickyMods.remove(code)
                                 } else {
                                     heldMods.add(code)
                                 }
+                                syncRemoteMods()
                                 updateModHighlights()
                             }
                             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                                 preview.visibility = View.GONE
                                 if (heldMods.remove(code)) {
-                                    // A click just presses the key once, like any other
-                                    // key: nothing stays armed or highlighted. Combos
-                                    // come from holding it (second finger) or from
-                                    // double-tapping to lock it.
-                                    if (ev.eventTime - downAt < 900) {
+                                    if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                                        ev.eventTime - downAt < 900
+                                    ) {
                                         val last = lastModTap[code] ?: 0L
                                         if (ev.eventTime - last < 400) {
+                                            stickyMods.remove(code)
                                             lockedMods.add(code)
                                             lastModTap[code] = 0L
                                         } else {
                                             lastModTap[code] = ev.eventTime
-                                            if (ev.actionMasked == MotionEvent.ACTION_UP) {
-                                                session?.sendKeyCombination(code)
-                                            }
+                                            // One-shot: keep it held until the next key.
+                                            stickyMods.add(code)
                                         }
                                     }
-                                    heldUsedMods.remove(code)
+                                    syncRemoteMods()
                                 }
                                 updateModHighlights()
                             }
@@ -2103,7 +2273,7 @@ class ViewerActivity : AppCompatActivity() {
                     var repeating = false
                     val repeater = object : Runnable {
                         override fun run() {
-                            if (!repeating || dialogRef?.isShowing != true) {
+                            if (!repeating || winKeyboardOverlay == null) {
                                 repeating = false
                                 return
                             }
@@ -2219,7 +2389,7 @@ class ViewerActivity : AppCompatActivity() {
                 sw("撤销", 1f, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_Z),
                 sw("全选", 1f, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_A),
                 K("▾", intArrayOf(), weight = 0.7f, special = true,
-                    onClick = { dialogRef?.dismiss() }),
+                    onClick = { dismissWinKeyboard() }),
             ),
             44, 15f, 0
         )
@@ -2299,27 +2469,35 @@ class ViewerActivity : AppCompatActivity() {
             54, 14f, 6
         )
 
-        val dialog = Dialog(this)
-        dialogRef = dialog
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        dialog.setContentView(frame)
-        // The touchpad stays usable while the keyboard is up: outside touches go
-        // through and do NOT dismiss (use the ▾ key or Back to close).
-        dialog.setCanceledOnTouchOutside(false)
-        winKeyboardDialog = dialog
-        dialog.setOnDismissListener {
-            winKeyboardDialog = null
-            if (!keyboardVisible) setDimmed(true)
-        }
-        dialog.show()
-        val w = dialog.window ?: return
-        w.setGravity(Gravity.BOTTOM)
-        w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
-        // No dim layer: Android treats touches that pass through a dimmed window
-        // as "untrusted" and drops them, which killed the touchpad above the keys.
-        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        // 面板做成同一个窗口里的最上层 View，不再用 Dialog。
+        // Dialog 是另一个窗口：哪怕加 NOT_FOCUSABLE，指针在它上面时点击/悬停仍先落进
+        // 那个窗口（鼠标划过面板时事件被面板吞掉、HUD 只剩个位数/s），还牵扯焦点和
+        // 指针捕获。放进 root 后焦点/指针捕获都留在触摸板窗口，面板只吃自己那块区域的
+        // 触摸，其余区域照样落到触摸板上。
+        frame.isClickable = false
+        root.addView(
+            frame,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        winKeyboardOverlay = frame
+    }
+
+    /** 关闭屏幕键盘面板，并松开面板上还按着的修饰键。 */
+    private fun dismissWinKeyboard() {
+        // Release anything still held down on the remote first.
+        winKeyboardReleaseMods?.invoke()
+        winKeyboardReleaseMods = null
+        val v = winKeyboardOverlay ?: return
+        winKeyboardOverlay = null
+        root.removeView(v)
+        heldMods.clear()
+        stickyMods.clear()
+        lockedMods.clear()
+        updateModHighlights()
+        if (!keyboardVisible) setDimmed(true)
     }
 
     @Deprecated("Deprecated in Java")
@@ -2329,6 +2507,7 @@ class ViewerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        Log.i("FocusDiag", "resume focus=${hasWindowFocus()}")
         // Living on the cover display is a normal state now: fold the phone and the
         // cover becomes the touchpad while the glasses keep showing the desktop.
         // (DexService moves this screen between the two displays as the phone folds
@@ -2345,6 +2524,16 @@ class ViewerActivity : AppCompatActivity() {
         if (myDisplayId != ownDisplayId) {
             ownDisplayId = myDisplayId
             closePresentation()
+            // 合盖/展开换屏：清掉上一块屏的调暗状态并按新屏重新计时；内屏与外屏
+            // 使用完全相同的明暗逻辑（触摸点亮、5 秒空闲调暗）。
+            if (screenDimmed) {
+                screenDimmed = false
+                litByIme = false
+                val attrs = window.attributes
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
+            }
+            armDimTimer()
         }
         refreshPresentation()
     }
@@ -2353,20 +2542,24 @@ class ViewerActivity : AppCompatActivity() {
         root.removeCallbacks(pointerTicker)
         root.removeCallbacks(twoFingerHold)
         root.removeCallbacks(padLongPress)
-        root.removeCallbacks(desktopTicker)
-        root.removeCallbacks(hudTicker)
         root.removeCallbacks(captureWatchdog)
         root.removeCallbacks(captureReclaim)
         root.removeCallbacks(captureRetry)
         root.removeCallbacks(captureReleaseIfHeld)
         root.removeCallbacks(dimRunnable)
         displayManager?.unregisterDisplayListener(displayListener)
+        session?.let { if (it.keyActivityListener === keyActivityListener) it.keyActivityListener = null }
+        desktop?.cancelPress()
+        session?.controller?.let {
+            if (it.rawMouseDesktop === rawMouseDesktop) it.rawMouseDesktop = null
+        }
         dexShell?.stop()
         closePresentation()
         super.onDestroy()
     }
 
     override fun onPause() {
+        Log.i("FocusDiag", "pause focus=${hasWindowFocus()} keyboard=${keyboardVisible}")
         dismissSpeedOverlay()
         releaseAllKeys()
         if (CAPTURE_ENABLED) {
@@ -2384,6 +2577,7 @@ class ViewerActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        Log.i("FocusDiag", "focus=$hasFocus editFocus=${::keyboardInput.isInitialized && keyboardInput.hasFocus()} capture=${::touchpadArea.isInitialized && touchpadArea.hasPointerCapture()}")
         // Re-hide the navigation bar after returning from another window.
         if (hasFocus) {
             hideSystemBars()
