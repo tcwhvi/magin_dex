@@ -26,63 +26,61 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Foreground service that owns the DeX session. Its notification is the guaranteed
- * way to stop everything even if the viewer UI is gone.
+ * Foreground service that owns the DeX session.
+ *
+ * Uses an event-driven [DisplayManager.DisplayListener] instead of 300ms background
+ * polling to detect Flip cover-screen fold/unfold transitions instantaneously.
  */
 class DexService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val handler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** Last seen fold state; the watcher only acts on transitions. */
+    private var displayManager: DisplayManager? = null
+    private var displayListenerRegistered = false
+
+    /** Last seen fold state; acts only on real fold/unfold transitions. */
     private var folded = false
 
-    private val foldWatcher = object : Runnable {
-        override fun run() {
-            handler.postDelayed(this, FOLD_POLL_MS)
-            // 只看外屏：它只在合盖时点亮。内屏的逻辑 state 在折叠后仍可能报 ON，
-            // 不能拿它当判据。
-            val dm = getSystemService(DisplayManager::class.java)
-            val coverOn = dm?.displays?.any { d ->
-                d.displayId != Display.DEFAULT_DISPLAY &&
-                    !d.name.equals("scrcpy", ignoreCase = true) &&
-                    d.state == Display.STATE_ON &&
-                    d.width.toLong() * d.height < COVER_MAX_AREA
-            } == true
-            if (coverOn == folded) return
-            folded = coverOn
+    private val foldDisplayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = evaluateFoldTransition()
+        override fun onDisplayChanged(displayId: Int) = evaluateFoldTransition()
+        override fun onDisplayRemoved(displayId: Int) = evaluateFoldTransition()
+    }
 
-            // 会话保持不动，把触摸板搬到亮着的那块屏上。
-            // 合盖 → 外屏当触摸板（眼镜继续显示桌面）；展开 → 回内屏。
-            if (coverOn) {
-                // Folded: the main screen sleeps, which stops the viewer and takes the
-                // glasses presentation down with it (the whole desktop goes black, apps
-                // look "gone"). Bring MagicDex up on the cover display instead — a plain
-                // `am start` is rerouted there by the system, MainActivity forwards
-                // straight to the viewer (singleTask), and the presentation comes back.
-                Log.i(TAG, "folded: moving the pad to the cover display")
-                serviceScope.launch {
-                    withContext(Dispatchers.IO) {
-                        try {
-                            ScrcpySession.current?.shell(
-                                "am start -n ${packageName}/.MainActivity",
-                                8000L
-                            )
-                        } catch (e: Exception) {
-                            Log.w(TAG, "could not bring the pad to the cover display", e)
-                        }
-                    }
-                }
-                return
-            }
-            Log.i(TAG, "unfolded, moving the touchpad back to the main display")
+    private fun evaluateFoldTransition() {
+        val coverOn = isCoverOn()
+        if (coverOn == folded) return
+        folded = coverOn
+
+        if (coverOn) {
+            Log.i(TAG, "folded: moving the pad to the cover display")
             serviceScope.launch {
                 withContext(Dispatchers.IO) {
+                    try {
+                        ScrcpySession.current?.shell(
+                            "am start -n ${packageName}/.MainActivity",
+                            8000L
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "could not bring the pad to the cover display", e)
+                    }
+                }
+            }
+            return
+        }
+
+        Log.i(TAG, "unfolded, moving the touchpad back to the main display")
+        serviceScope.launch {
+            withContext(Dispatchers.IO) {
+                try {
                     ScrcpySession.current?.shell(
                         "am start --display ${Display.DEFAULT_DISPLAY} " +
                             "--activity-clear-top -n ${packageName}/.ViewerActivity",
                         8000L
                     )
+                } catch (e: Exception) {
+                    Log.w(TAG, "could not move touchpad back to main display", e)
                 }
             }
         }
@@ -107,10 +105,8 @@ class DexService : Service() {
                 startForeground(NOTIFICATION_ID, buildNotification())
 
                 folded = isCoverOn()
-                handler.postDelayed(foldWatcher, FOLD_POLL_MS)
+                registerFoldListener()
 
-                // The session is created in [Companion.start] (synchronously, in the
-                // caller) so the viewer can never race an async service start.
                 val session = ScrcpySession.current
                 if (session == null) {
                     shutDown()
@@ -133,11 +129,32 @@ class DexService : Service() {
         return START_NOT_STICKY
     }
 
-    /** True while the phone is closed: the cover display is the only lit one. */
+    private fun registerFoldListener() {
+        if (displayListenerRegistered) return
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        displayManager = dm
+        dm.registerDisplayListener(foldDisplayListener, mainHandler)
+        displayListenerRegistered = true
+    }
+
+    private fun unregisterFoldListener() {
+        if (!displayListenerRegistered) return
+        try {
+            displayManager?.unregisterDisplayListener(foldDisplayListener)
+        } catch (_: Exception) {
+        }
+        displayListenerRegistered = false
+    }
+
+    /** True while the phone is closed: the cover display is lit. */
     private fun isCoverOn(): Boolean {
         val dm = getSystemService(DisplayManager::class.java) ?: return false
         return dm.displays.any { d ->
-            d.displayId == COVER_DISPLAY_ID && d.state == Display.STATE_ON
+            d.displayId != Display.DEFAULT_DISPLAY &&
+                !d.name.equals("scrcpy", ignoreCase = true) &&
+                !d.name.equals("magicdex", ignoreCase = true) &&
+                d.state == Display.STATE_ON &&
+                (d.displayId == COVER_DISPLAY_ID || d.width.toLong() * d.height < COVER_MAX_AREA)
         }
     }
 
@@ -148,8 +165,7 @@ class DexService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        handler.removeCallbacks(foldWatcher)
-        // The service dying must never leave a session (and the overlay display) behind.
+        unregisterFoldListener()
         ScrcpySession.current?.stop()
         serviceScope.cancel()
     }
@@ -199,14 +215,7 @@ class DexService : Service() {
 
     companion object {
         private const val TAG = "DexService"
-
-        /** 合盖检测的轮询间隔。 */
-        private const val FOLD_POLL_MS = 300L
-
-        /** Flip 的外屏 display id。 */
         private const val COVER_DISPLAY_ID = 1
-
-        /** 外屏面积远小于内屏，用它把「内置外屏」和真正的 Type-C 外接屏区分开。 */
         private const val COVER_MAX_AREA = 1_000_000L
 
         private const val CHANNEL_ID = "dex_session"
@@ -216,13 +225,14 @@ class DexService : Service() {
         const val ACTION_LAUNCH = "com.magicdex.LAUNCH_APP"
         const val EXTRA_PACKAGE = "pkg"
 
-        fun start(context: Context) {
+        fun start(context: Context, startedFolded: Boolean = false) {
             if (ScrcpySession.current == null) {
                 val windowed = Prefs.getWindowed(context)
                 val session = ScrcpySession(
                     context.applicationContext,
                     Prefs.getDisplaySpec(context),
                     windowed,
+                    startedFolded = startedFolded,
                 )
                 ScrcpySession.current = session
                 session.start()

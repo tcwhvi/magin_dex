@@ -20,11 +20,17 @@ class DesktopOverlayView @JvmOverloads constructor(
 
     var controller: DesktopController? = null
 
+    /** Supplies live pointer coordinates in video space so hover highlights & wake pulses render accurately. */
+    var cursorProvider: (() -> Pair<Float, Float>?)? = null
+
+    /** Hardware cursor views handle the arrow glyph by default; enable only if a software glyph is desired. */
+    var drawSoftwareCursor: Boolean = false
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val c = controller ?: return
         if (width == 0 || height == 0) return
-        c.draw(canvas, width, height, null)
+        c.draw(canvas, width, height, cursorProvider?.invoke(), drawSoftwareCursor)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean = false

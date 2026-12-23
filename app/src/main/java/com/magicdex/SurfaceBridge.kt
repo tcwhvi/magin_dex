@@ -4,7 +4,9 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
+import android.os.Process
 import android.view.Surface
 
 /**
@@ -41,6 +43,13 @@ class SurfaceBridgeProvider : ContentProvider() {
     ): Int = 0
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val callingUid = Binder.getCallingUid()
+        if (callingUid != Process.SHELL_UID &&
+            callingUid != Process.ROOT_UID &&
+            callingUid != Process.myUid()
+        ) {
+            throw SecurityException("SurfaceBridge: unauthorized caller uid=$callingUid")
+        }
         val out = Bundle()
         if (method == "getSurface") {
             val s = SurfaceBridge.surface

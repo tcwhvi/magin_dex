@@ -338,21 +338,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDex() {
-        // Folded, the system reroutes every activity launch to the cover display (an
-        // in-app ActivityOptions launch with the virtual display id is rerouted too,
-        // verified), so the external screen can never host an app. The cover display is
-        // the only one that is on while the phone is closed — checking it directly is
-        // more reliable than asking which display this activity happens to run on
-        // (that is null while the screen sleeps, and can be the external display).
         val dm = getSystemService(DisplayManager::class.java)
         val coverOn = dm?.getDisplay(COVER_DISPLAY_ID)?.state == android.view.Display.STATE_ON
         if (coverOn) {
-            android.widget.Toast.makeText(
+            Toast.makeText(
                 this,
-                "现在是合盖状态：请展开手机再启动（合盖时应用无法放到外接屏）",
-                android.widget.Toast.LENGTH_LONG
+                "检测到合盖状态：正在临时模拟展开以创建外接桌面…",
+                Toast.LENGTH_SHORT
             ).show()
-            return
         }
         val (w, h) = when {
             radio1080.isChecked -> 1920 to 1080
@@ -364,7 +357,7 @@ class MainActivity : AppCompatActivity() {
         Prefs.setDisplaySpec(this, "${w}x${h}/${dpi}")
         Prefs.setWindowed(this, windowedSwitch.isChecked)
 
-        DexService.start(this)
+        DexService.start(this, startedFolded = coverOn)
         startActivity(Intent(this, ViewerActivity::class.java))
     }
 

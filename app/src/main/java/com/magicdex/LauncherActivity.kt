@@ -1,72 +1,70 @@
 package com.magicdex
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ListView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
-import android.app.AlertDialog
 import com.magicdex.scrcpy.ScrcpySession
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * The DeX desktop: wallpaper, app shortcuts and real system widgets (AppWidgetHost),
- * rendered full screen on the virtual display. App windows open as freeform windows on
- * top of it, and the taskbar is painted over the video by the viewer's desktop shell,
- * so this screen keeps its bottom strip clear for it.
+ * The DeX desktop: wallpaper, app shortcuts and real system widgets ([AppWidgetHost]),
+ * rendered full screen on the virtual display.
  *
- * Layout is a 12x6 cell grid; both widgets and shortcuts occupy cells. Widgets are
- * bound through AppWidgetManager (the shell grants com.magicdex BIND_APPWIDGET via
- * `appwidget grantbind`; if the bind is refused the system's bind dialog is shown).
- * Long-press on empty desktop opens the add/remove menu.
- *
- * Sizes come from the display's pixel size (not dp): the virtual display's density is
- * unrelated to the phone's, so dp sizing made icons tiny at 1080p/4K.
+ * Enhancements:
+ * - Bounded `previewExecutor` + tag-verified ViewHolder partial updates in [showWidgetPicker]
+ *   (eliminating unbounded thread creation and whole-list `notifyDataSetChanged()` jank).
+ * - Right-click (`BUTTON_SECONDARY`) & stationary long-press context menu on desktop items
+ *   and empty desktop space.
+ * - Interactive `cw × ch` grid resizing for placed widgets with live collision search and
+ *   dp-accurate `AppWidgetManager.updateAppWidgetOptions` refresh.
  */
 class LauncherActivity : Activity() {
 
-    /**
-     * 桌面窗口是否允许获得输入焦点。
-     *
-     * - 桌面前台（没有 App 窗口在前）时必须可聚焦：否则虚拟屏上没有 focused window，
-     *   任何按键事件送进虚拟屏都会让 InputDispatcher 等焦点 10 秒后判应用 ANR
-     *   （"Application does not have a focused window"）。
-     * - 有 App 窗口在前时不可聚焦：这台 ROM 上触摸非焦点窗口会 setFocusedTask，
-     *   把桌面任务提到 App 窗口上面，桌面会把前台 App 盖住。
-     */
     private var desktopFocusable = true
 
     fun setDesktopFocusable(focusable: Boolean) {
         if (desktopFocusable == focusable) return
         desktopFocusable = focusable
         if (focusable) {
-            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             window.decorView.requestFocus()
         } else {
-            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         }
     }
 
@@ -85,7 +83,7 @@ class LauncherActivity : Activity() {
         var cy: Int = 0,
         var cw: Int = 1,
         var ch: Int = 1,
-        var view: View? = null,        // live view on the desk (not persisted)
+        var view: View? = null,
     )
 
     private val items = ArrayList<Item>()
@@ -94,7 +92,7 @@ class LauncherActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var awm: AppWidgetManager
     private lateinit var host: AppWidgetHost
-    private lateinit var desk: FrameLayout
+    private lateinit var desk: DeskLayout
     private lateinit var hint: TextView
 
     private val cols = 12
@@ -108,21 +106,18 @@ class LauncherActivity : Activity() {
     private var layoutH = 0
     private var layoutDensity = 0f
 
-    /** 小组件是否已经补建完（首帧只放图标和占位，不阻塞启动）。 */
     private var widgetsBuilt = false
     private val widgetBuildRunnable = Runnable { buildWidgetsNow() }
 
-    /** 图标缓存 + 固定线程池：替代每个图标起一个线程，resize 后也不用重新加载。 */
-    private val iconCache = HashMap<String, android.graphics.drawable.Drawable?>()
+    private val iconCache = HashMap<String, Drawable?>()
     private val iconWaiters = HashMap<String, MutableList<ImageView>>()
-    private val iconExecutor = Executors.newFixedThreadPool(3)
+    private val iconExecutor = Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "launcher-icon").apply { isDaemon = true }
+    }
+    private val previewExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "widget-preview").apply { isDaemon = true }
+    }
 
-    /**
-     * 按桌面实际像素尺寸与密度重算网格几何。会话启动时 LauncherActivity 的窗口先是
-     * 系统 freeform 默认的 1920×1080（即使目标屏是 4K），随后才被 DexShell 拉满整屏，
-     * 所以不能只在 onCreate 里按当时的 displayMetrics 算一次。
-     * 返回 true 表示尺寸或密度发生了变化。
-     */
     private fun updateMetrics(w: Int, h: Int, density: Float): Boolean {
         if (w <= 0 || h <= 0) return false
         if (w == layoutW && h == layoutH && density == layoutDensity) return false
@@ -131,7 +126,6 @@ class LauncherActivity : Activity() {
         layoutDensity = density
         padX = (w * 0.03f).toInt()
         padTop = (h * 0.05f).toInt()
-        // Leave room for the taskbar the viewer paints at the bottom of the video.
         padBottom = (h * 0.115f).toInt()
         cellW = ((w - 2 * padX) / cols).coerceAtLeast(1)
         cellH = ((h - padTop - padBottom) / rows).coerceAtLeast(1)
@@ -139,14 +133,12 @@ class LauncherActivity : Activity() {
         return true
     }
 
-    /** 桌面可视区域发生尺寸变化（自由窗口被外部拉大/还原）时只重排，不重建小组件。 */
     private fun onDeskSize(w: Int, h: Int) {
         if (!updateMetrics(w, h, resources.displayMetrics.density)) return
         relayoutItems()
         if (!widgetsBuilt) scheduleWidgets(200L)
     }
 
-    /** AppWidget 的 minWidth/minHeight 与 OPTION_* 都是 dp：网格单元也换算成 dp。 */
     private fun cellDpW(): Float = cellW / layoutDensity.coerceAtLeast(0.1f)
     private fun cellDpH(): Float = cellH / layoutDensity.coerceAtLeast(0.1f)
 
@@ -154,9 +146,6 @@ class LauncherActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Start focusable so the desktop-only display has a focused window (keyboard
-        // events are deliverable). ViewerActivity makes this window NOT_FOCUSABLE as
-        // soon as an app window comes in front (see setDesktopFocusable).
         instance = this
         desktopFocusable = true
 
@@ -175,14 +164,15 @@ class LauncherActivity : Activity() {
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(0xFF0D1017.toInt(), 0xFF16202E.toInt(), 0xFF1E2A3C.toInt())
         )
-        // Long-press on empty desktop -> add/remove menu.
         desk.setOnLongClickListener {
-            showDeskMenu()
+            if (!dragging && !itemMenuOpenedThisPress && dragItem == null) {
+                showDeskMenu()
+            }
             true
         }
 
         hint = TextView(this).apply {
-            text = "长按桌面：添加小组件 / 应用"
+            text = "右键或长按桌面：添加小组件 / 应用 · 右键小组件可调整大小"
             setTextColor(0x99FFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_PX, h * 0.018f)
             gravity = Gravity.CENTER
@@ -200,14 +190,15 @@ class LauncherActivity : Activity() {
 
         load()
         render()
-        // 小组件推迟到首帧之后补建：首次会话 provider 冷启动很慢，不能挡住图标和首帧。
         scheduleWidgets(300L)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
         desk.removeCallbacks(widgetBuildRunnable)
+        desk.removeCallbacks(itemHoldRunnable)
         iconExecutor.shutdownNow()
+        previewExecutor.shutdownNow()
         host.stopListening()
         super.onDestroy()
     }
@@ -223,10 +214,6 @@ class LauncherActivity : Activity() {
 
     // -- Rendering ------------------------------------------------------------------
 
-    /**
-     * 首帧渲染：只建应用图标和小组件占位块，主线程不被 host.createView 阻塞；
-     * 小组件由 [scheduleWidgets] 在首帧后逐个补建。
-     */
     private fun render() {
         desk.removeAllViews()
         desk.addView(
@@ -238,7 +225,6 @@ class LauncherActivity : Activity() {
             )
         )
 
-        // Drop widget items whose provider vanished / is no longer bound.
         val dead = items.filter { it.kind == "widget" && awm.getAppWidgetInfo(it.widgetId) == null }
         if (dead.isNotEmpty()) {
             items.removeAll(dead.toSet())
@@ -264,7 +250,6 @@ class LauncherActivity : Activity() {
         return lp
     }
 
-    /** 小组件占位块：浅色圆角矩形，等真正的 widget view 建好后原地替换。 */
     private fun buildWidgetPlaceholder(): View {
         val d = resources.displayMetrics.density
         return View(this).apply {
@@ -277,7 +262,6 @@ class LauncherActivity : Activity() {
         }
     }
 
-    /** 尺寸/密度变化后只改已有 view 的几何与小组件 options，不销毁重建。 */
     private fun relayoutItems() {
         val gap = (cellW * 0.04f).toInt()
         val iconSize = min(cellW * 0.62f, cellH * 0.55f).toInt().coerceAtLeast(24)
@@ -311,7 +295,6 @@ class LauncherActivity : Activity() {
         desk.postDelayed(widgetBuildRunnable, delayMs)
     }
 
-    /** 首帧之后逐个补建小组件：每个之间 post 一帧，主线程有机会处理输入和绘制。 */
     private fun buildWidgetsNow() {
         if (widgetsBuilt || isFinishing || isDestroyed) return
         widgetsBuilt = true
@@ -344,7 +327,6 @@ class LauncherActivity : Activity() {
         hint.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
     }
 
-    /** Adds just one item's view (no full re-render: recreating every widget stutters). */
     private fun addItemView(it: Item) {
         val v = when (it.kind) {
             "widget" -> buildWidgetView(it)
@@ -355,7 +337,6 @@ class LauncherActivity : Activity() {
         updateHint()
     }
 
-    /** Removes one item's view only. */
     private fun removeItemView(it: Item) {
         it.view?.let { desk.removeView(it) }
         it.view = null
@@ -372,25 +353,22 @@ class LauncherActivity : Activity() {
             return null
         }
         updateWidgetOptions(it)
-        Log.i(
-            "Launcher",
-            "widget ${it.widgetId} created in ${SystemClock.uptimeMillis() - t0}ms"
-        )
+        Log.i("Launcher", "widget ${it.widgetId} created in ${SystemClock.uptimeMillis() - t0}ms")
         return v
     }
 
-    /** Tell the widget how much room it actually got. AppWidget options are in dp,
-     *  not px: pass the container's px size divided by the display density. */
+    /** AppWidget options MUST be passed in dp (container px divided by display density). */
     private fun updateWidgetOptions(it: Item) {
         val density = layoutDensity.coerceAtLeast(0.1f)
         val gap = (cellW * 0.04f).toInt()
         val optW = ((it.cw * cellW - gap) / density).roundToInt()
         val optH = ((it.ch * cellH - gap) / density).roundToInt()
-        val opt = Bundle()
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, optW)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, optH)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, optW)
-        opt.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, optH)
+        val opt = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, optW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, optH)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, optW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, optH)
+        }
         try {
             awm.updateAppWidgetOptions(it.widgetId, opt)
         } catch (e: Exception) {
@@ -407,13 +385,14 @@ class LauncherActivity : Activity() {
         val iconSize = min(cellW * 0.62f, cellH * 0.55f).toInt().coerceAtLeast(24)
         val iv = ImageView(this)
         col.addView(iv, LinearLayout.LayoutParams(iconSize, iconSize))
-        val tv = TextView(this)
-        tv.text = labelOf(item.pkg)
-        tv.setTextColor(0xFFE9ECF1.toInt())
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, (cellH * 0.14f).coerceIn(10f, 28f))
-        tv.gravity = Gravity.CENTER_HORIZONTAL
-        tv.maxLines = 1
-        tv.ellipsize = TextUtils.TruncateAt.END
+        val tv = TextView(this).apply {
+            text = labelOf(item.pkg)
+            setTextColor(0xFFE9ECF1.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, (cellH * 0.14f).coerceIn(10f, 28f))
+            gravity = Gravity.CENTER_HORIZONTAL
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         col.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         loadIcon(iv, item.pkg)
         return col
@@ -426,11 +405,11 @@ class LauncherActivity : Activity() {
         }
         val waiters = iconWaiters.getOrPut(pkg) { ArrayList() }
         waiters.add(view)
-        if (waiters.size > 1) return // 同包名已有加载任务，等它一起回填
+        if (waiters.size > 1) return
         iconExecutor.execute {
             val d = try {
                 packageManager.getApplicationIcon(pkg)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
             runOnUiThread {
@@ -464,28 +443,35 @@ class LauncherActivity : Activity() {
         )
     }
 
-    // -- Drag to reposition ----------------------------------------------------------
+    // -- Drag to reposition + Right-click / Stationary Hold Context Menu ------------
 
     private var dragView: View? = null
     private var dragItem: Item? = null
     private var dragging = false
+    private var itemMenuOpenedThisPress = false
+    private var rightClickConsumed = false
     private var dragDownX = 0f
     private var dragDownY = 0f
     private var dragDownTime = 0L
     private var dragMouse = false
-    private var dragLogAt = 0L
 
-    /** 拖拽诊断：logcat -s LauncherDrag，同时显示在桌面 HUD 的「拖拽」行。 */
-    private fun dragDebug(msg: String) {
-        Log.i("LauncherDrag", msg)
+    private val itemHoldRunnable = Runnable {
+        val item = dragItem ?: return@Runnable
+        if (dragging || itemMenuOpenedThisPress) return@Runnable
+        desk.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        desk.cancelActiveChildTouch(dragDownX, dragDownY)
+        itemMenuOpenedThisPress = true
+        showItemContextMenu(item)
     }
 
-    /**
-     * The desk container: intercepts a press-and-hold (or a mouse drag) on an item and
-     * slides its view; dropping snaps it to the nearest free grid cell. A plain tap
-     * passes straight through to the widget / shortcut.
-     */
     private inner class DeskLayout(context: android.content.Context) : FrameLayout(context) {
+        fun cancelActiveChildTouch(x: Float, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, x, y, 0)
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+        }
+
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             if (w != layoutW || h != layoutH) {
@@ -498,51 +484,56 @@ class LauncherActivity : Activity() {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    removeCallbacks(itemHoldRunnable)
                     dragging = false
-                    dragView = null
-                    dragItem = null
+                    itemMenuOpenedThisPress = false
+                    val isSecondary = (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 ||
+                        ev.actionButton == MotionEvent.BUTTON_SECONDARY
                     val hit = itemViewAt(ev.x, ev.y)
-                    if (hit != null) {
-                        dragView = hit
-                        dragItem = items.firstOrNull { it.view === hit }
+                    val matchedItem = if (hit != null) items.firstOrNull { it.view === hit } else null
+
+                    if (isSecondary) {
+                        rightClickConsumed = true
+                        dragView = null
+                        dragItem = null
+                        if (matchedItem != null) {
+                            showItemContextMenu(matchedItem)
+                        } else {
+                            showDeskMenu()
+                        }
+                        return true
+                    }
+
+                    rightClickConsumed = false
+                    dragView = hit
+                    dragItem = matchedItem
+                    if (hit != null && matchedItem != null) {
                         dragDownX = ev.x
                         dragDownY = ev.y
                         dragDownTime = ev.eventTime
-                        dragMouse = ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
-                        val it = dragItem
-                        dragDebug(
-                            "down x=${ev.x.toInt()} y=${ev.y.toInt()} " +
-                                "hit=#${items.indexOf(it)} cw=${it?.cw} ch=${it?.ch} " +
-                                "at(${it?.cx},${it?.cy}) view=${hit.left},${hit.top},${hit.right},${hit.bottom} " +
-                                "desk=${desk.width}x${desk.height} cell=${cellW}x${cellH} mouse=$dragMouse"
-                        )
-                    } else {
-                        dragDebug(
-                            "down x=${ev.x.toInt()} y=${ev.y.toInt()} hit=null " +
-                                "desk=${desk.width}x${desk.height} cell=${cellW}x${cellH} " +
-                                "mouse=${ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE)}"
-                        )
+                        dragMouse = ev.isFromSource(InputDevice.SOURCE_MOUSE)
+                        val handled = super.dispatchTouchEvent(ev)
+                        // Prevent DeskLayout's own ~500ms long-click from firing over item menus.
+                        cancelLongPress()
+                        postDelayed(itemHoldRunnable, 540L)
+                        return handled
                     }
                     return super.dispatchTouchEvent(ev)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (rightClickConsumed || itemMenuOpenedThisPress) return true
                     val v = dragView
                     val item = dragItem
                     if (v != null && item != null) {
                         val dx = ev.x - dragDownX
                         val dy = ev.y - dragDownY
+                        if (abs(dx) > 18f || abs(dy) > 18f) {
+                            removeCallbacks(itemHoldRunnable)
+                        }
                         if (!dragging) {
-                            val holdOk = dragMouse || ev.eventTime - dragDownTime > 350
-                            if (holdOk && (Math.abs(dx) > 18f || Math.abs(dy) > 18f)) {
+                            val holdOk = dragMouse || ev.eventTime - dragDownTime > 320
+                            if (holdOk && (abs(dx) > 18f || abs(dy) > 18f)) {
                                 dragging = true
-                                dragLogAt = 0L
-                                dragDebug(
-                                    "start x=${ev.x.toInt()} dx=${dx.toInt()} dy=${dy.toInt()} " +
-                                        "holdOk=$holdOk dt=${ev.eventTime - dragDownTime} " +
-                                        "item=${item.cw}x${item.ch} at(${item.cx},${item.cy})"
-                                )
-                                // Stop the child (widget button etc.) from treating this
-                                // as its own press.
                                 val cancel = MotionEvent.obtain(ev)
                                 cancel.action = MotionEvent.ACTION_CANCEL
                                 super.dispatchTouchEvent(cancel)
@@ -555,27 +546,24 @@ class LauncherActivity : Activity() {
                         if (dragging) {
                             v.translationX = dx
                             v.translationY = dy
-                            val now = ev.eventTime
-                            if (now - dragLogAt > 150) {
-                                dragLogAt = now
-                                val cx0 = v.left + dx + v.width / 2f
-                                val cy0 = v.top + dy + v.height / 2f
-                                val ptx = Math.round((cx0 - padX) / cellW - item.cw / 2f)
-                                    .coerceIn(0, maxOf(0, cols - item.cw))
-                                val pty = Math.round((cy0 - padTop) / cellH - item.ch / 2f)
-                                    .coerceIn(0, maxOf(0, rows - item.ch))
-                                dragDebug(
-                                    "move x=${ev.x.toInt()} dx=${dx.toInt()} " +
-                                        "center=${cx0.toInt()},${cy0.toInt()} tx=$ptx ty=$pty " +
-                                        "free=${fitsAt(item, ptx, pty)}"
-                                )
-                            }
                             return true
                         }
                     }
                     return super.dispatchTouchEvent(ev)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    removeCallbacks(itemHoldRunnable)
+                    if (rightClickConsumed) {
+                        rightClickConsumed = false
+                        return true
+                    }
+                    if (itemMenuOpenedThisPress) {
+                        itemMenuOpenedThisPress = false
+                        dragView = null
+                        dragItem = null
+                        super.dispatchTouchEvent(ev)
+                        return true
+                    }
                     val v = dragView
                     val item = dragItem
                     val wasDragging = dragging
@@ -617,12 +605,7 @@ class LauncherActivity : Activity() {
         val rawTy = Math.round((centerY - padTop) / cellH - item.ch / 2f)
         val tx = rawTx.coerceIn(0, maxOf(0, cols - item.cw))
         val ty = rawTy.coerceIn(0, maxOf(0, rows - item.ch))
-        val spot = nearestFree(item, tx, ty)
-        dragDebug(
-            "up center=${centerX.toInt()},${centerY.toInt()} raw=$rawTx,$rawTy " +
-                "tx=$tx,$ty free=${fitsAt(item, tx, ty)} spot=${spot.first},${spot.second} " +
-                "item=${item.cw}x${item.ch} at(${item.cx},${item.cy})->(${spot.first},${spot.second})"
-        )
+        val spot = nearestFreeForSize(item, tx, ty, item.cw, item.ch) ?: (item.cx to item.cy)
         item.cx = spot.first
         item.cy = spot.second
         v.translationX = 0f
@@ -637,42 +620,232 @@ class LauncherActivity : Activity() {
         save()
     }
 
-    private fun fitsAt(item: Item, cx: Int, cy: Int): Boolean {
-        if (cx < 0 || cy < 0 || cx + item.cw > cols || cy + item.ch > rows) return false
+    private fun fitsAtSize(item: Item, cx: Int, cy: Int, cw: Int, ch: Int): Boolean {
+        if (cx < 0 || cy < 0 || cx + cw > cols || cy + ch > rows) return false
         for (o in items) {
             if (o === item) continue
-            if (cx < o.cx + o.cw && cx + item.cw > o.cx && cy < o.cy + o.ch && cy + item.ch > o.cy) {
+            if (cx < o.cx + o.cw && cx + cw > o.cx && cy < o.cy + o.ch && cy + ch > o.cy) {
                 return false
             }
         }
         return true
     }
 
-    /** Closest cell to (cx, cy) where the item fits without overlapping others. */
-    private fun nearestFree(item: Item, cx: Int, cy: Int): Pair<Int, Int> {
-        if (fitsAt(item, cx, cy)) return cx to cy
+    /** Closest cell to (cx, cy) where [item] fits with dimensions [cw] × [ch], or null if full. */
+    private fun nearestFreeForSize(
+        item: Item, cx: Int, cy: Int, cw: Int, ch: Int,
+    ): Pair<Int, Int>? {
+        if (cw > cols || ch > rows) return null
+        val clampedX = cx.coerceIn(0, cols - cw)
+        val clampedY = cy.coerceIn(0, rows - ch)
+        if (fitsAtSize(item, clampedX, clampedY, cw, ch)) return clampedX to clampedY
         var best: Pair<Int, Int>? = null
         var bestD = Int.MAX_VALUE
-        for (y in 0..rows - item.ch) {
-            for (x in 0..cols - item.cw) {
-                if (!fitsAt(item, x, y)) continue
-                val d = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+        for (y in 0..(rows - ch)) {
+            for (x in 0..(cols - cw)) {
+                if (!fitsAtSize(item, x, y, cw, ch)) continue
+                val d = (x - clampedX) * (x - clampedX) + (y - clampedY) * (y - clampedY)
                 if (d < bestD) {
                     bestD = d
                     best = x to y
                 }
             }
         }
-        return best ?: (cx to cy)
+        return best
     }
 
-    // -- Desktop menu ---------------------------------------------------------------
+    // -- Desktop & Item Context Menus + Interactive Widget Resize -------------------
+
+    private fun showItemContextMenu(item: Item) {
+        val title = titleOf(item)
+        if (item.kind == "widget") {
+            val opts = arrayOf(
+                "调整大小（当前 ${item.cw}×${item.ch} 格）",
+                "从桌面移除",
+                "桌面菜单（添加小组件 / 应用）"
+            )
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(opts) { _, which ->
+                    when (which) {
+                        0 -> showWidgetResizeDialog(item)
+                        1 -> removeItem(item)
+                        2 -> showDeskMenu()
+                    }
+                }
+                .show()
+        } else {
+            val opts = arrayOf(
+                "打开应用",
+                "从桌面移除",
+                "桌面菜单（添加小组件 / 应用）"
+            )
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(opts) { _, which ->
+                    when (which) {
+                        0 -> launchApp(item.pkg)
+                        1 -> removeItem(item)
+                        2 -> showDeskMenu()
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun showWidgetResizeDialog(item: Item) {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        var selW = item.cw.coerceIn(1, cols)
+        var selH = item.ch.coerceIn(1, rows)
+
+        val rootCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(18), dp(24), dp(10))
+        }
+
+        val statusTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        val wValTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            minWidth = dp(76)
+        }
+        val hValTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            minWidth = dp(76)
+        }
+
+        var positiveBtn: Button? = null
+
+        fun refreshState() {
+            wValTv.text = "$selW 格"
+            hValTv.text = "$selH 格"
+            val spot = nearestFreeForSize(item, item.cx, item.cy, selW, selH)
+            if (spot == null) {
+                statusTv.text = "桌面剩余网格不足以容纳 ${selW}×${selH} 格，请减小尺寸或移除其他项"
+                statusTv.setTextColor(0xFFFF7A7A.toInt())
+                positiveBtn?.isEnabled = false
+            } else if (spot.first == item.cx && spot.second == item.cy) {
+                statusTv.text = "尺寸 ${selW}×${selH} 格（原地直接缩放）"
+                statusTv.setTextColor(0xFF8CC4FF.toInt())
+                positiveBtn?.isEnabled = true
+            } else {
+                statusTv.text = "尺寸 ${selW}×${selH} 格（将自动停靠至邻近空位 ${spot.first + 1},${spot.second + 1}）"
+                statusTv.setTextColor(0xFFE8EAED.toInt())
+                positiveBtn?.isEnabled = true
+            }
+        }
+
+        fun buildStepperRow(label: String, valView: TextView, onDelta: (Int) -> Unit): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+                val lbl = TextView(this@LauncherActivity).apply {
+                    text = label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                }
+                addView(lbl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val minus = Button(this@LauncherActivity).apply {
+                    text = "−"
+                    setOnClickListener { onDelta(-1) }
+                }
+                addView(minus, LinearLayout.LayoutParams(dp(48), dp(42)))
+                addView(valView)
+                val plus = Button(this@LauncherActivity).apply {
+                    text = "+"
+                    setOnClickListener { onDelta(1) }
+                }
+                addView(plus, LinearLayout.LayoutParams(dp(48), dp(42)))
+            }
+        }
+
+        rootCol.addView(
+            buildStepperRow("宽度（1–$cols 格）", wValTv) { d ->
+                selW = (selW + d).coerceIn(1, cols)
+                refreshState()
+            }
+        )
+        rootCol.addView(
+            buildStepperRow("高度（1–$rows 格）", hValTv) { d ->
+                selH = (selH + d).coerceIn(1, rows)
+                refreshState()
+            }
+        )
+
+        val presetsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        val presets = listOf(2 to 2, 4 to 2, 4 to 3, 6 to 3, 6 to 4, 8 to 4)
+        for ((pw, ph) in presets) {
+            if (pw > cols || ph > rows) continue
+            val chip = Button(this).apply {
+                text = "${pw}×${ph}"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    selW = pw
+                    selH = ph
+                    refreshState()
+                }
+            }
+            presetsRow.addView(
+                chip,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(4)
+                }
+            )
+        }
+        rootCol.addView(presetsRow)
+        rootCol.addView(statusTv)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("调整小组件大小：${titleOf(item)}")
+            .setView(rootCol)
+            .setPositiveButton("应用") { _, _ ->
+                applyWidgetResize(item, selW, selH)
+            }
+            .setNegativeButton("取消", null)
+            .create()
+
+        dialog.setOnShowListener {
+            positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            refreshState()
+        }
+        dialog.show()
+    }
+
+    private fun applyWidgetResize(item: Item, newCw: Int, newCh: Int) {
+        val spot = nearestFreeForSize(item, item.cx, item.cy, newCw, newCh) ?: return
+        item.cx = spot.first
+        item.cy = spot.second
+        item.cw = newCw
+        item.ch = newCh
+        item.view?.layoutParams = itemLayoutParams(item)
+        if (widgetsBuilt && item.kind == "widget") {
+            updateWidgetOptions(item)
+        }
+        save()
+    }
 
     private fun showDeskMenu() {
         val options = ArrayList<String>()
         options.add("添加小组件")
         options.add("添加应用")
-        for (it in items) options.add("移除：" + titleOf(it))
+        val widgets = items.filter { it.kind == "widget" }
+        for (w in widgets) {
+            options.add("调整大小：${titleOf(w)}（${w.cw}×${w.ch}）")
+        }
+        for (it in items) {
+            options.add("移除：" + titleOf(it))
+        }
 
         AlertDialog.Builder(this)
             .setTitle("桌面")
@@ -680,7 +853,8 @@ class LauncherActivity : Activity() {
                 when {
                     which == 0 -> showWidgetPicker()
                     which == 1 -> showAppPicker()
-                    else -> removeItem(items[which - 2])
+                    which < 2 + widgets.size -> showWidgetResizeDialog(widgets[which - 2])
+                    else -> removeItem(items[which - 2 - widgets.size])
                 }
             }
             .show()
@@ -692,7 +866,7 @@ class LauncherActivity : Activity() {
         if (info != null) {
             return try {
                 info.loadLabel(packageManager).toString()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 it.provider
             }
         }
@@ -713,19 +887,28 @@ class LauncherActivity : Activity() {
     }
 
     private class WidgetRow(
+        val key: String,
         val info: AppWidgetProviderInfo,
         val label: String,
         val sub: String,
-        val icon: android.graphics.drawable.Drawable?,
+        val icon: Drawable?,
     ) {
-        var preview: android.graphics.drawable.Drawable? = null
+        @Volatile
+        var preview: Drawable? = null
+        @Volatile
         var started = false
     }
+
+    private class PickerViewHolder(
+        val root: LinearLayout,
+        val image: ImageView,
+        val text: TextView,
+    )
 
     private fun showWidgetPicker() {
         val providers = try {
             awm.installedProviders
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             emptyList()
         }
         if (providers.isEmpty()) {
@@ -733,27 +916,28 @@ class LauncherActivity : Activity() {
             return
         }
         val density = resources.displayMetrics.density
+        val densityDpi = resources.displayMetrics.densityDpi
 
         val rows = providers.map { info ->
+            val key = info.provider.flattenToString()
             val label = try {
                 info.loadLabel(packageManager).toString()
-            } catch (e: Exception) {
-                info.provider.flattenToString()
+            } catch (_: Exception) {
+                key
             }
             val w = if (info.minWidth > 0) info.minWidth else 250
             val h = if (info.minHeight > 0) info.minHeight else 120
             val cw = ceil(w / cellDpW()).toInt().coerceIn(1, cols)
             val ch = ceil(h / cellDpH()).toInt().coerceIn(1, rows)
             val icon = try {
-                info.loadIcon(this, resources.displayMetrics.densityDpi)
-            } catch (e: Exception) {
+                info.loadIcon(this, densityDpi)
+            } catch (_: Exception) {
                 null
             }
-            WidgetRow(info, label, "${info.provider.packageName} · 占 ${cw}×${ch} 格", icon)
+            WidgetRow(key, info, label, "${info.provider.packageName} · 默认 ${cw}×${ch} 格", icon)
         }
 
-        val filtered = ArrayList<WidgetRow>()
-        filtered.addAll(rows)
+        val filtered = ArrayList<WidgetRow>(rows)
 
         val edit = EditText(this).apply {
             hint = "搜索小组件（名称 / 包名）"
@@ -763,50 +947,68 @@ class LauncherActivity : Activity() {
             setPadding(28, 16, 28, 16)
         }
         val list = ListView(this)
-        val adapter = object : android.widget.BaseAdapter() {
+        val adapter = object : BaseAdapter() {
             override fun getCount(): Int = filtered.size
             override fun getItem(position: Int): Any = filtered[position]
             override fun getItemId(position: Int): Long = position.toLong()
+
             override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val holder: PickerViewHolder
+                if (convertView != null && convertView.tag is PickerViewHolder) {
+                    holder = convertView.tag as PickerViewHolder
+                } else {
+                    val col = LinearLayout(this@LauncherActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(28, 12, 28, 12)
+                    }
+                    val iv = ImageView(this@LauncherActivity).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    }
+                    col.addView(
+                        iv,
+                        LinearLayout.LayoutParams((126 * density).toInt(), (84 * density).toInt())
+                    )
+                    val tv = TextView(this@LauncherActivity).apply {
+                        setTextColor(0xFFE9ECF1.toInt())
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setLineSpacing(0f, 1.2f)
+                    }
+                    col.addView(
+                        tv,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            .apply { leftMargin = (18 * density).toInt() }
+                    )
+                    holder = PickerViewHolder(col, iv, tv)
+                    col.tag = holder
+                }
+
                 val row = filtered[position]
-                val col = LinearLayout(this@LauncherActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(28, 12, 28, 12)
-                }
-                val iv = ImageView(this@LauncherActivity)
-                iv.scaleType = ImageView.ScaleType.FIT_CENTER
-                iv.setImageDrawable(row.preview ?: row.icon)
-                col.addView(
-                    iv,
-                    LinearLayout.LayoutParams((126 * density).toInt(), (84 * density).toInt())
-                )
-                val tv = TextView(this@LauncherActivity).apply {
-                    text = row.label + "\n" + row.sub
-                    setTextColor(0xFFE9ECF1.toInt())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                    setLineSpacing(0f, 1.2f)
-                }
-                col.addView(
-                    tv,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        .apply { leftMargin = (18 * density).toInt() }
-                )
+                holder.image.tag = row.key
+                holder.image.setImageDrawable(row.preview ?: row.icon)
+                holder.text.text = "${row.label}\n${row.sub}"
+
                 if (row.preview == null && !row.started) {
                     row.started = true
-                    Thread({
+                    val boundView = holder.image
+                    val expectedKey = row.key
+                    previewExecutor.execute {
                         val d = try {
-                            row.info.loadPreviewImage(this@LauncherActivity, resources.displayMetrics.densityDpi)
-                        } catch (e: Exception) {
+                            row.info.loadPreviewImage(this@LauncherActivity, densityDpi)
+                        } catch (_: Exception) {
                             null
                         }
-                        if (d != null) runOnUiThread {
+                        if (d != null) {
                             row.preview = d
-                            notifyDataSetChanged()
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed && boundView.tag == expectedKey) {
+                                    boundView.setImageDrawable(d)
+                                }
+                            }
                         }
-                    }, "widget-preview").start()
+                    }
                 }
-                return col
+                return holder.root
             }
         }
         list.adapter = adapter
@@ -833,14 +1035,16 @@ class LauncherActivity : Activity() {
             dialog.dismiss()
             addWidget(filtered[position].info)
         }
-        edit.addTextChangedListener(object : android.text.TextWatcher {
-            override fun afterTextChanged(s: android.text.Editable?) {
+        edit.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
                 val q = s?.toString()?.trim()?.lowercase().orEmpty()
                 filtered.clear()
                 if (q.isEmpty()) {
                     filtered.addAll(rows)
                 } else {
-                    filtered.addAll(rows.filter { it.label.lowercase().contains(q) || it.sub.lowercase().contains(q) })
+                    filtered.addAll(
+                        rows.filter { it.label.lowercase().contains(q) || it.sub.lowercase().contains(q) }
+                    )
                 }
                 adapter.notifyDataSetChanged()
             }
@@ -855,7 +1059,7 @@ class LauncherActivity : Activity() {
         val id = host.allocateAppWidgetId()
         val bound = try {
             awm.bindAppWidgetIdIfAllowed(id, info.provider)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
         Log.i("Launcher", "bind widget $id ${info.provider.flattenToString()} -> $bound")
@@ -863,7 +1067,6 @@ class LauncherActivity : Activity() {
             placeWidget(id, info)
             return
         }
-        // No permission yet: let the system show its confirm dialog.
         pendingBind = Item(kind = "widget", widgetId = id, provider = info.provider.flattenToString())
         val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
@@ -921,7 +1124,6 @@ class LauncherActivity : Activity() {
             .show()
     }
 
-    /** First grid position where a cw x ch block fits, row-major. */
     private fun findFree(cw: Int, ch: Int): Pair<Int, Int>? {
         val used = Array(rows) { BooleanArray(cols) }
         for (it in items) {
@@ -936,7 +1138,10 @@ class LauncherActivity : Activity() {
                 var ok = true
                 outer@ for (yy in y until y + ch) {
                     for (xx in x until x + cw) {
-                        if (used[yy][xx]) { ok = false; break@outer }
+                        if (used[yy][xx]) {
+                            ok = false
+                            break@outer
+                        }
                     }
                 }
                 if (ok) return x to y
@@ -990,13 +1195,11 @@ class LauncherActivity : Activity() {
         }
     }
 
-    // -- App data -------------------------------------------------------------------
-
     private fun labelOf(pkg: String): String {
         return try {
             val pm = packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             pkg
         }
     }
@@ -1018,7 +1221,6 @@ class LauncherActivity : Activity() {
         private const val HOST_ID = 0x4D44
         private const val REQ_BIND = 41
 
-        /** 当前桌面 Activity 实例；ViewerActivity 根据前台是否有 App 窗口调整可聚焦性。 */
         @Volatile
         var instance: LauncherActivity? = null
             private set
